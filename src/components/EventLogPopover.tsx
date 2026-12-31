@@ -4,11 +4,15 @@ import {
   Bell,
   CheckCircle2,
   Crosshair,
+  Download,
   Info,
+  ShieldAlert,
+  ShieldOff,
   X,
 } from 'lucide-react';
 import { BUILDING_CONFIG_MAP } from '../config/parkConfig';
 import { useParkStore } from '../store/useParkStore';
+import { downloadDailyCsvReport } from '../utils/exportReport';
 import type { EntityId, ParkEventCategory, ParkEventLevel } from '../types/vpp';
 
 type FilterGroup = 'all' | 'dispatch' | 'assets' | 'weather';
@@ -49,7 +53,7 @@ const CATEGORY_META: Record<
     nightCls: 'bg-amber-500/20 text-amber-300 border-amber-400/25',
   },
   storage: {
-    label: '地上储能',
+    label: '液冷储能',
     group: 'assets',
     dayCls: 'bg-emerald-500/15 text-emerald-700 border-emerald-500/25',
     nightCls: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/25',
@@ -75,7 +79,7 @@ const CATEGORY_META: Record<
 };
 
 function getEntityShortLabel(id: EntityId): string {
-  if (id === 'storage') return '地上储能';
+  if (id === 'storage') return '液冷储能';
   if (id === 'charging') return '光储充站';
   const cfg = BUILDING_CONFIG_MAP[id];
   return cfg ? `${cfg.code}楼` : id;
@@ -96,6 +100,10 @@ export function EventLogPopover() {
   const cleanMode = useParkStore((s) => s.cleanMode);
   const toggleEventLog = useParkStore((s) => s.toggleEventLog);
   const selectEntity = useParkStore((s) => s.selectEntity);
+  const focusAsset = useParkStore((s) => s.focusAsset);
+  const isolateAlarm = useParkStore((s) => s.isolateAlarm);
+  const resolveAlarm = useParkStore((s) => s.resolveAlarm);
+  const activeAlarms = useParkStore((s) => s.activeAlarms);
   const telemetry = useParkStore((s) => s.telemetry);
 
   const [filter, setFilter] = useState<FilterGroup>('all');
@@ -117,6 +125,11 @@ export function EventLogPopover() {
     return () => document.removeEventListener('mousedown', onMouseDown);
   }, [eventLogOpen, toggleEventLog]);
 
+  const unresolvedAlarms = useMemo(
+    () => activeAlarms.filter((a) => a.status !== 'resolved'),
+    [activeAlarms]
+  );
+
   const filteredEvents = useMemo(() => {
     if (filter === 'all') return telemetry.events;
     return telemetry.events.filter((ev) => CATEGORY_META[ev.category].group === filter);
@@ -127,8 +140,8 @@ export function EventLogPopover() {
   }
 
   const glassCls = isDaytime
-    ? 'bg-white/85 backdrop-blur-xl border border-white/70 text-slate-800 shadow-[0_18px_44px_rgba(15,23,42,0.16)]'
-    : 'bg-slate-900/85 backdrop-blur-xl border border-white/15 text-slate-100 shadow-[0_20px_48px_rgba(2,6,23,0.65)]';
+    ? 'bg-white/90 backdrop-blur-xl border border-white/70 text-slate-800 shadow-[0_18px_44px_rgba(15,23,42,0.16)]'
+    : 'bg-slate-900/90 backdrop-blur-xl border border-white/15 text-slate-100 shadow-[0_20px_48px_rgba(2,6,23,0.65)]';
 
   const borderSubtle = isDaytime ? 'border-slate-900/10' : 'border-white/10';
   const mutedText = isDaytime ? 'text-slate-500' : 'text-slate-400';
@@ -140,29 +153,177 @@ export function EventLogPopover() {
       className={`fixed top-[64px] right-3 z-40 w-[356px] max-w-[calc(100vw-24px)] rounded-2xl overflow-hidden flex flex-col pointer-events-auto transition-all duration-300 select-none ${glassCls}`}
     >
       {/* 头部 */}
-      <div className={`px-3.5 py-2.5 flex items-center justify-between border-b ${borderSubtle}`}>
-        <div className="flex items-center gap-2">
-          <Bell className="w-4 h-4 text-sky-500" />
-          <span className="text-[13px] font-semibold">实时调度与事件流</span>
+      <div className={`px-3.5 py-2.5 flex items-center justify-between gap-2 border-b ${borderSubtle}`}>
+        <div className="flex items-center gap-2 min-w-0">
+          <Bell className={`w-4 h-4 shrink-0 ${unresolvedAlarms.length > 0 ? 'text-rose-500' : 'text-sky-500'}`} />
+          <span className="text-[13px] font-semibold truncate">实时告警与事件流</span>
           <span
-            className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold vpp-tabular ${
-              isDaytime ? 'bg-slate-900/10 text-slate-600' : 'bg-white/10 text-slate-300'
+            className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold vpp-tabular shrink-0 ${
+              unresolvedAlarms.length > 0
+                ? 'bg-rose-500/20 text-rose-500'
+                : isDaytime
+                  ? 'bg-slate-900/10 text-slate-600'
+                  : 'bg-white/10 text-slate-300'
             }`}
           >
-            {telemetry.events.length}
+            {unresolvedAlarms.length > 0 ? `${unresolvedAlarms.length} 告警` : telemetry.events.length}
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => toggleEventLog(false)}
-          className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
-            isDaytime ? 'hover:bg-slate-900/10 text-slate-500' : 'hover:bg-white/10 text-slate-400'
-          }`}
-          title="关闭事件日志"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => downloadDailyCsvReport(telemetry)}
+            className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[10px] font-semibold transition-colors ${
+              isDaytime
+                ? 'bg-sky-500/10 text-sky-700 hover:bg-sky-500/20'
+                : 'bg-sky-500/20 text-sky-300 hover:bg-sky-500/30'
+            }`}
+            title="导出今日零碳智慧园区 VPP 运行日报 CSV"
+          >
+            <Download className="w-3 h-3" />
+            <span>导出 CSV 日报</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => toggleEventLog(false)}
+            className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
+              isDaytime ? 'hover:bg-slate-900/10 text-slate-500' : 'hover:bg-white/10 text-slate-400'
+            }`}
+            title="关闭事件日志"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
+
+      {/* 置顶活跃故障告警处置区 */}
+      {unresolvedAlarms.length > 0 && (
+        <div
+          className={`px-3 py-2.5 space-y-2 border-b ${
+            isDaytime
+              ? 'bg-rose-50/75 border-rose-200/80'
+              : 'bg-rose-950/35 border-rose-500/25'
+          }`}
+        >
+          <div className="flex items-center justify-between text-[10px] font-bold text-rose-500">
+            <span className="flex items-center gap-1">
+              <ShieldAlert className="w-3.5 h-3.5 animate-pulse" />
+              活跃设备故障告警（点击卡片飞镜定位）
+            </span>
+            <span className="vpp-tabular">{unresolvedAlarms.length} 条待闭环</span>
+          </div>
+
+          {unresolvedAlarms.map((alarm) => {
+            const isIsolated = alarm.status === 'isolated';
+            return (
+              <div
+                key={alarm.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  focusAsset(alarm.assetTarget);
+                  toggleEventLog(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    focusAsset(alarm.assetTarget);
+                    toggleEventLog(false);
+                  }
+                }}
+                className={`rounded-xl p-2.5 border cursor-pointer transition-all ${
+                  isIsolated
+                    ? isDaytime
+                      ? 'bg-amber-50/90 border-amber-400/70 hover:bg-amber-50'
+                      : 'bg-amber-500/15 border-amber-400/45 hover:bg-amber-500/20'
+                    : isDaytime
+                      ? 'bg-white/95 border-rose-400/80 hover:border-rose-500 shadow-sm'
+                      : 'bg-rose-950/55 border-rose-500/60 hover:border-rose-400'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          isIsolated ? 'bg-amber-500' : 'bg-rose-500 animate-ping'
+                        }`}
+                      />
+                      <span className="text-xs font-bold truncate">{alarm.title}</span>
+                    </div>
+                    <p className={`text-[10px] leading-snug mt-1 ${isDaytime ? 'text-slate-600' : 'text-slate-300'}`}>
+                      {alarm.description}
+                    </p>
+                    <p
+                      className={`text-[10px] mt-1 font-medium ${
+                        isIsolated
+                          ? isDaytime
+                            ? 'text-amber-700'
+                            : 'text-amber-300'
+                          : isDaytime
+                            ? 'text-rose-700'
+                            : 'text-rose-300'
+                      }`}
+                    >
+                      {alarm.impactSummary}
+                    </p>
+                  </div>
+                  <span className={`text-[10px] vpp-tabular shrink-0 ${mutedText}`}>
+                    {alarm.triggeredAt}
+                  </span>
+                </div>
+
+                {/* 操作按钮：一键隔离 / 消警恢复 */}
+                <div className="mt-2 pt-2 border-t border-rose-500/15 flex items-center justify-between gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[10px] font-medium text-sky-500">
+                    <Crosshair className="w-3 h-3" />
+                    飞镜高亮 {getEntityShortLabel(alarm.targetEntityId)}
+                  </span>
+
+                  <div className="flex items-center gap-1.5">
+                    {!isIsolated ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          isolateAlarm(alarm.id);
+                        }}
+                        className="inline-flex items-center gap-1 h-6 px-2 rounded-lg text-[10px] font-semibold bg-amber-500 hover:bg-amber-400 text-white shadow-sm transition-colors"
+                      >
+                        <ShieldOff className="w-3 h-3" />
+                        一键隔离
+                      </button>
+                    ) : (
+                      <span
+                        className={`inline-flex items-center px-2 h-6 rounded-lg text-[10px] font-semibold ${
+                          isDaytime
+                            ? 'bg-amber-500/15 text-amber-700'
+                            : 'bg-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        已安全隔离
+                      </span>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        resolveAlarm(alarm.id);
+                      }}
+                      className="inline-flex items-center gap-1 h-6 px-2 rounded-lg text-[10px] font-semibold bg-emerald-500 hover:bg-emerald-400 text-white shadow-sm transition-colors"
+                    >
+                      <CheckCircle2 className="w-3 h-3" />
+                      消警恢复
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* 分类筛选 */}
       <div className={`px-3 py-2 flex items-center gap-1 border-b ${borderSubtle}`}>
@@ -190,7 +351,7 @@ export function EventLogPopover() {
       </div>
 
       {/* 事件列表 */}
-      <div className="max-h-[380px] overflow-y-auto vpp-scrollbar divide-y divide-slate-500/10">
+      <div className="max-h-[340px] overflow-y-auto vpp-scrollbar divide-y divide-slate-500/10">
         {filteredEvents.length === 0 ? (
           <div className={`py-10 text-center text-xs ${mutedText}`}>
             当前分类下暂无调度或联动事件
@@ -266,7 +427,7 @@ export function EventLogPopover() {
       <div
         className={`px-3.5 py-1.5 border-t text-[10px] flex items-center justify-between ${borderSubtle} ${mutedText}`}
       >
-        <span>带定位标识的事件可一键 3D 聚焦实体</span>
+        <span>点击故障或定位事件可直飞 3D 资产高亮</span>
         <span className="vpp-tabular">园区 {telemetry.formattedTime}</span>
       </div>
     </aside>

@@ -5,9 +5,11 @@ import { PARK_LOCATION } from '../config/parkConfig';
 import { calculateSolarPosition, createDateAtParkHour } from '../services/weatherService';
 import { useParkStore } from '../store/useParkStore';
 import type { WeatherCondition } from '../types/vpp';
+import { getMoonHaloTexture, getMoonSurfaceTexture } from './fxTextures';
 
 const SKY_RADIUS = 580;
 const STAR_RADIUS = 540;
+const MOON_RADIUS = 492;
 const CLOUD_PUFF_COUNT = 165;
 const RAIN_DROP_COUNT = 3200;
 const SNOW_FLAKE_COUNT = 2600;
@@ -17,6 +19,7 @@ interface WeatherPresetVisual {
   cloudThickness: number;
   cloudOpacity: number;
   sunAttenuation: number;
+  moonVisibilityFactor: number;
   fogDensity: number;
   hazeStrength: number;
   skyDesat: number;
@@ -39,6 +42,7 @@ const WEATHER_VISUAL_PRESETS: Record<WeatherCondition, WeatherPresetVisual> = {
     cloudThickness: 0.85,
     cloudOpacity: 0.78,
     sunAttenuation: 1.0,
+    moonVisibilityFactor: 1.0,
     fogDensity: 0.00105,
     hazeStrength: 0.24,
     skyDesat: 0.0,
@@ -59,6 +63,7 @@ const WEATHER_VISUAL_PRESETS: Record<WeatherCondition, WeatherPresetVisual> = {
     cloudThickness: 1.0,
     cloudOpacity: 0.84,
     sunAttenuation: 0.82,
+    moonVisibilityFactor: 0.76,
     fogDensity: 0.00145,
     hazeStrength: 0.32,
     skyDesat: 0.14,
@@ -79,6 +84,7 @@ const WEATHER_VISUAL_PRESETS: Record<WeatherCondition, WeatherPresetVisual> = {
     cloudThickness: 1.18,
     cloudOpacity: 0.9,
     sunAttenuation: 0.44,
+    moonVisibilityFactor: 0.34,
     fogDensity: 0.0024,
     hazeStrength: 0.48,
     skyDesat: 0.58,
@@ -99,6 +105,7 @@ const WEATHER_VISUAL_PRESETS: Record<WeatherCondition, WeatherPresetVisual> = {
     cloudThickness: 1.05,
     cloudOpacity: 0.72,
     sunAttenuation: 0.28,
+    moonVisibilityFactor: 0.12,
     fogDensity: 0.0062,
     hazeStrength: 0.86,
     skyDesat: 0.78,
@@ -119,6 +126,7 @@ const WEATHER_VISUAL_PRESETS: Record<WeatherCondition, WeatherPresetVisual> = {
     cloudThickness: 1.28,
     cloudOpacity: 0.92,
     sunAttenuation: 0.26,
+    moonVisibilityFactor: 0.14,
     fogDensity: 0.0038,
     hazeStrength: 0.62,
     skyDesat: 0.72,
@@ -139,6 +147,7 @@ const WEATHER_VISUAL_PRESETS: Record<WeatherCondition, WeatherPresetVisual> = {
     cloudThickness: 1.42,
     cloudOpacity: 0.95,
     sunAttenuation: 0.15,
+    moonVisibilityFactor: 0.04,
     fogDensity: 0.0052,
     hazeStrength: 0.74,
     skyDesat: 0.82,
@@ -159,6 +168,7 @@ const WEATHER_VISUAL_PRESETS: Record<WeatherCondition, WeatherPresetVisual> = {
     cloudThickness: 1.52,
     cloudOpacity: 0.97,
     sunAttenuation: 0.1,
+    moonVisibilityFactor: 0.02,
     fogDensity: 0.0058,
     hazeStrength: 0.78,
     skyDesat: 0.86,
@@ -179,6 +189,7 @@ const WEATHER_VISUAL_PRESETS: Record<WeatherCondition, WeatherPresetVisual> = {
     cloudThickness: 1.24,
     cloudOpacity: 0.91,
     sunAttenuation: 0.34,
+    moonVisibilityFactor: 0.11,
     fogDensity: 0.0044,
     hazeStrength: 0.68,
     skyDesat: 0.68,
@@ -217,14 +228,16 @@ const DUSK_GLOW = new THREE.Color('#ff844b');
 
 const DAY_SUN_COLOR = new THREE.Color('#fff7e8');
 const GOLDEN_SUN_COLOR = new THREE.Color('#ffaa5c');
-const MOON_LIGHT_COLOR = new THREE.Color('#9ec0ff');
+const MOON_LIGHT_COLOR = new THREE.Color('#a8c8ff');
+const MOON_DISC_CLEAR = new THREE.Color('#f4f8ff');
+const MOON_DISC_HAZY = new THREE.Color('#bfd2ea');
 
 const DAY_HEMI_SKY = new THREE.Color('#b9dcff');
 const DAY_HEMI_GROUND = new THREE.Color('#7e8c94');
 const TWILIGHT_HEMI_SKY = new THREE.Color('#e6a98a');
 const TWILIGHT_HEMI_GROUND = new THREE.Color('#4a4654');
-const NIGHT_HEMI_SKY = new THREE.Color('#2e4778');
-const NIGHT_HEMI_GROUND = new THREE.Color('#151d2e');
+const NIGHT_HEMI_SKY = new THREE.Color('#345086');
+const NIGHT_HEMI_GROUND = new THREE.Color('#162033');
 
 const LIGHTNING_COLOR = new THREE.Color('#dcecff');
 const NIGHT_CLOUD_TOP = new THREE.Color('#2c3c5c');
@@ -235,6 +248,7 @@ const SNOW_RAIN_NIGHT = new THREE.Color('#7e9cc4');
 
 // ===== Reusable Scratch Objects (Zero Per-Frame Allocations) =====
 const tmpSunDir = new THREE.Vector3(0.4, 0.75, 0.5);
+const tmpMoonDir = new THREE.Vector3(-0.4, 0.65, -0.5);
 const tmpTargetZenith = new THREE.Color();
 const tmpTargetMid = new THREE.Color();
 const tmpTargetHorizon = new THREE.Color();
@@ -250,6 +264,7 @@ const tmpTargetRainColor = new THREE.Color();
 const tmpTargetSnowColor = new THREE.Color();
 const tmpGray = new THREE.Color();
 const tmpFlashColor = new THREE.Color();
+const ORIGIN_VEC = new THREE.Vector3(0, 0, 0);
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
@@ -430,14 +445,11 @@ void main() {
 
   vec3 col = mix(uCloudBottomColor, uCloudTopColor, lit);
 
-  // Subtle warm rim during sunrise / sunset
   vec3 warmRim = vec3(1.0, 0.66, 0.38);
   col = mix(col, warmRim, uTwilightStrength * pow(max(sunLight, 0.0), 1.4) * 0.55);
 
-  // Thunderstorm electric flash on cloud layer
   col += vec3(0.55, 0.72, 0.98) * uLightning * (0.45 + 0.55 * (1.0 - upLight));
 
-  // Soft distance blend into horizon fog
   float distFade = smoothstep(140.0, 460.0, vDist);
   col = mix(col, uFogColor, distFade * 0.72);
 
@@ -669,7 +681,6 @@ function createInstancedCloudGeometry(): THREE.InstancedBufferGeometry {
   instGeo.setAttribute('aScale', new THREE.InstancedBufferAttribute(scales, 3));
   instGeo.setAttribute('aThreshold', new THREE.InstancedBufferAttribute(thresholds, 1));
   instGeo.setAttribute('aShade', new THREE.InstancedBufferAttribute(shades, 1));
-  // Large bounding sphere prevents frustum culling when shader drifts vertices
   instGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 115, 0), 480);
 
   return instGeo;
@@ -785,6 +796,9 @@ export function WeatherSkySystem() {
   const ambientLightRef = useRef<THREE.AmbientLight>(null);
   const cloudMeshRef = useRef<THREE.Mesh>(null);
   const starPointsRef = useRef<THREE.Points>(null);
+  const moonGroupRef = useRef<THREE.Group>(null);
+  const moonDiscMeshRef = useRef<THREE.Mesh>(null);
+  const moonHaloMeshRef = useRef<THREE.Mesh>(null);
   const rainMeshRef = useRef<THREE.Mesh>(null);
   const snowPointsRef = useRef<THREE.Points>(null);
 
@@ -795,11 +809,13 @@ export function WeatherSkySystem() {
     driftX: 0,
     driftZ: 0,
     sunDir: new THREE.Vector3(0.45, 0.72, 0.52),
+    moonDir: new THREE.Vector3(-0.42, 0.58, -0.52),
     sunLightDir: new THREE.Vector3(0.45, 0.72, 0.52),
     cloudCover: 0.35,
     cloudThickness: 0.95,
     cloudOpacity: 0.8,
     sunVisibility: 0.85,
+    moonVisibility: 0.0,
     twilightStrength: 0.0,
     hazeStrength: 0.28,
     fogDensity: 0.0014,
@@ -825,9 +841,38 @@ export function WeatherSkySystem() {
   // Geometries & ShaderMaterials (created once & cleanly disposed on unmount)
   const skyGeo = useMemo(() => new THREE.SphereGeometry(SKY_RADIUS, 32, 20), []);
   const starGeo = useMemo(() => createStarfieldGeometry(), []);
+  const moonGeo = useMemo(() => new THREE.SphereGeometry(15.2, 32, 24), []);
+  const moonHaloGeo = useMemo(() => new THREE.PlaneGeometry(88, 88), []);
   const cloudGeo = useMemo(() => createInstancedCloudGeometry(), []);
   const rainGeo = useMemo(() => createRainGeometry(), []);
   const snowGeo = useMemo(() => createSnowGeometry(), []);
+
+  const moonMat = useMemo(() => {
+    const surfaceTex = getMoonSurfaceTexture();
+    return new THREE.MeshBasicMaterial({
+      map: surfaceTex,
+      color: MOON_DISC_CLEAR.clone(),
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      fog: false,
+      toneMapped: false,
+    });
+  }, []);
+
+  const moonHaloMat = useMemo(() => {
+    const haloTex = getMoonHaloTexture();
+    return new THREE.MeshBasicMaterial({
+      map: haloTex,
+      color: '#dbeafe',
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      fog: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+    });
+  }, []);
 
   const skyMat = useMemo(
     () =>
@@ -946,11 +991,15 @@ export function WeatherSkySystem() {
       }
       skyGeo.dispose();
       starGeo.dispose();
+      moonGeo.dispose();
+      moonHaloGeo.dispose();
       cloudGeo.dispose();
       rainGeo.dispose();
       snowGeo.dispose();
       skyMat.dispose();
       starMat.dispose();
+      moonMat.dispose();
+      moonHaloMat.dispose();
       cloudMat.dispose();
       rainMat.dispose();
       snowMat.dispose();
@@ -960,11 +1009,15 @@ export function WeatherSkySystem() {
     fogInstance,
     skyGeo,
     starGeo,
+    moonGeo,
+    moonHaloGeo,
     cloudGeo,
     rainGeo,
     snowGeo,
     skyMat,
     starMat,
+    moonMat,
+    moonHaloMat,
     cloudMat,
     rainMat,
     snowMat,
@@ -981,10 +1034,22 @@ export function WeatherSkySystem() {
     const condition = weather.condition;
     const preset = WEATHER_VISUAL_PRESETS[condition] ?? WEATHER_VISUAL_PRESETS.partly_cloudy;
 
-    // 1. Astronomical solar trajectory
+    // 1. Astronomical solar & complementary lunar trajectory
     const simDate = createDateAtParkHour(simulatedHour);
     const solar = calculateSolarPosition(PARK_LOCATION.lat, PARK_LOCATION.lon, simDate);
     tmpSunDir.set(solar.sunVector[0], solar.sunVector[1], solar.sunVector[2]).normalize();
+
+    // 互补天文月轨：日落后从东偏北升起，午夜高悬中天，清晨西落（略偏北西以便俯瞰与园区漫游赏月）
+    const moonAltRad = clamp(-solar.altitudeRad * 0.9 + 0.08, -0.78, 1.08);
+    const moonAzRad = solar.azimuthRad + Math.PI + 0.58;
+    const cosMoonAlt = Math.cos(moonAltRad);
+    tmpMoonDir
+      .set(
+        -cosMoonAlt * Math.sin(moonAzRad),
+        Math.sin(moonAltRad),
+        cosMoonAlt * Math.cos(moonAzRad)
+      )
+      .normalize();
 
     const altDeg = solar.altitudeDeg;
     const dayFactor = smoothstep(-5.5, 11.5, altDeg);
@@ -1020,7 +1085,7 @@ export function WeatherSkySystem() {
     tmpTargetFogColor.lerp(NIGHT_FOG_COLOR, nightFactor * 0.72);
     const targetFogDensity = preset.fogDensity * (1.0 + nightFactor * 0.18);
 
-    // 4. Target cloud look (sync with Open-Meteo cloudCover + preset floor)
+    // 4. Target cloud look (sync with live cloudCover + preset floor)
     const liveCloudRatio = clamp(weather.cloudCover / 100, 0, 1);
     const targetCloudCover = clamp(preset.cloudCover * 0.72 + liveCloudRatio * 0.28, 0.08, 1.0);
     tmpTargetCloudTop.copy(preset.cloudTopTint);
@@ -1032,22 +1097,36 @@ export function WeatherSkySystem() {
     tmpTargetCloudTop.lerp(NIGHT_CLOUD_TOP, nightFactor * 0.88);
     tmpTargetCloudBottom.lerp(NIGHT_CLOUD_BOTTOM, nightFactor * 0.9);
 
-    // 5. Target lighting (Sun during day, cool moonlight at night)
+    // 5. Target lighting (Sun during day, realistic clear-to-hazy moonlight at night)
     const sunAbove = smoothstep(-2.0, 8.0, altDeg);
     const targetSunVis = sunAbove * preset.sunAttenuation;
+
+    // 明月可见度：地平线以上 × 暮夜显隐 × 实时云量/天气衰减
+    const moonAbove = smoothstep(-0.02, 0.14, tmpMoonDir.y);
+    const moonDuskFade = smoothstep(5.5, -5.5, altDeg);
+    const cloudTransmittance = clamp(1.0 - liveCloudRatio * 0.78, 0.14, 1.0);
+    const targetMoonVis =
+      moonAbove *
+      moonDuskFade *
+      clamp(preset.moonVisibilityFactor * (0.58 + 0.42 * cloudTransmittance), 0, 1);
 
     tmpTargetSunColor.copy(DAY_SUN_COLOR).lerp(GOLDEN_SUN_COLOR, twilightFactor * 0.85);
     tmpTargetSunColor.lerp(MOON_LIGHT_COLOR, nightFactor);
 
     const dayDirPower = (0.55 + 2.35 * smoothstep(0.0, 42.0, altDeg)) * preset.sunAttenuation;
-    const nightMoonPower = 0.32 * (0.45 + 0.55 * preset.sunAttenuation);
+    // 清冷月光主光源：晴夜给予柔和立体高光与轻影，阴雨夜柔和收敛
+    const nightMoonPower = 0.2 + 0.28 * targetMoonVis;
     const targetDirIntensity = dayDirPower * dayFactor + nightMoonPower * nightFactor;
 
-    const targetFillIntensity = (0.34 * dayFactor + 0.14 * nightFactor) * (0.65 + 0.35 * preset.sunAttenuation);
+    const targetFillIntensity =
+      (0.34 * dayFactor + (0.14 + 0.1 * targetMoonVis) * nightFactor) *
+      (0.65 + 0.35 * preset.sunAttenuation);
     const targetHemiIntensity =
-      (0.74 + (1.0 - preset.sunAttenuation) * 0.28) * dayFactor + 0.34 * nightFactor;
+      (0.74 + (1.0 - preset.sunAttenuation) * 0.28) * dayFactor +
+      (0.32 + 0.1 * targetMoonVis) * nightFactor;
     const targetAmbientIntensity =
-      (0.22 + (1.0 - preset.sunAttenuation) * 0.16) * dayFactor + 0.18 * nightFactor;
+      (0.22 + (1.0 - preset.sunAttenuation) * 0.16) * dayFactor +
+      (0.17 + 0.05 * targetMoonVis) * nightFactor;
 
     tmpTargetHemiSky.copy(NIGHT_HEMI_SKY).lerp(DAY_HEMI_SKY, dayFactor);
     tmpTargetHemiSky.lerp(TWILIGHT_HEMI_SKY, twilightFactor * 0.65);
@@ -1072,11 +1151,17 @@ export function WeatherSkySystem() {
     st.initialized = true;
 
     st.sunDir.lerp(tmpSunDir, fastLerp).normalize();
+    st.moonDir.lerp(tmpMoonDir, fastLerp).normalize();
 
-    // Directional light smoothly switches to elevated moonlight angle after sunset
-    const lightTargetX = nightFactor > 0.65 ? -0.42 : st.sunDir.x;
-    const lightTargetY = nightFactor > 0.65 ? 0.78 : Math.max(0.16, st.sunDir.y);
-    const lightTargetZ = nightFactor > 0.65 ? -0.46 : st.sunDir.z;
+    // Directional light smoothly switches from sun trajectory to elevated moon trajectory after sunset
+    const useMoonLight = nightFactor > 0.55 && st.moonDir.y > 0.12;
+    const lightTargetX = useMoonLight ? st.moonDir.x : nightFactor > 0.55 ? -0.42 : st.sunDir.x;
+    const lightTargetY = useMoonLight
+      ? Math.max(0.28, st.moonDir.y)
+      : nightFactor > 0.55
+        ? 0.72
+        : Math.max(0.16, st.sunDir.y);
+    const lightTargetZ = useMoonLight ? st.moonDir.z : nightFactor > 0.55 ? -0.46 : st.sunDir.z;
     st.sunLightDir.x += (lightTargetX - st.sunLightDir.x) * lerpAlpha;
     st.sunLightDir.y += (lightTargetY - st.sunLightDir.y) * lerpAlpha;
     st.sunLightDir.z += (lightTargetZ - st.sunLightDir.z) * lerpAlpha;
@@ -1086,6 +1171,7 @@ export function WeatherSkySystem() {
     st.cloudThickness += (preset.cloudThickness - st.cloudThickness) * lerpAlpha;
     st.cloudOpacity += (preset.cloudOpacity - st.cloudOpacity) * lerpAlpha;
     st.sunVisibility += (targetSunVis - st.sunVisibility) * lerpAlpha;
+    st.moonVisibility += (targetMoonVis - st.moonVisibility) * lerpAlpha;
     st.twilightStrength += (twilightFactor - st.twilightStrength) * lerpAlpha;
     st.hazeStrength += (preset.hazeStrength - st.hazeStrength) * lerpAlpha;
     st.fogDensity += (targetFogDensity - st.fogDensity) * lerpAlpha;
@@ -1156,6 +1242,32 @@ export function WeatherSkySystem() {
     }
     fogInstance.density = st.fogDensity;
 
+    // Update realistic night moon & camera-facing silver halo
+    const moonVisible = st.moonVisibility > 0.012 && st.moonDir.y > -0.05;
+    if (moonGroupRef.current) {
+      moonGroupRef.current.visible = moonVisible;
+      if (moonVisible) {
+        moonGroupRef.current.position.set(
+          st.moonDir.x * MOON_RADIUS,
+          st.moonDir.y * MOON_RADIUS,
+          st.moonDir.z * MOON_RADIUS
+        );
+        if (moonDiscMeshRef.current) {
+          // Tidal lock: keep iconic maria hemisphere facing the park
+          moonDiscMeshRef.current.lookAt(ORIGIN_VEC);
+        }
+        if (moonHaloMeshRef.current) {
+          moonHaloMeshRef.current.quaternion.copy(camera.quaternion);
+          const haloScale = 1.0 + (1.0 - preset.moonVisibilityFactor) * 0.25;
+          moonHaloMeshRef.current.scale.setScalar(haloScale);
+        }
+        // 晴夜皎洁，多云偏朦胧略降月面锐度而留柔和银晕
+        moonMat.opacity = clamp(st.moonVisibility * 0.96, 0, 0.96);
+        moonMat.color.copy(MOON_DISC_HAZY).lerp(MOON_DISC_CLEAR, preset.moonVisibilityFactor);
+        moonHaloMat.opacity = clamp(st.moonVisibility * (0.64 + 0.14 * (1 - st.cloudCover)), 0, 0.78);
+      }
+    }
+
     // Update drifting 3D clouds
     st.driftX += st.windX * dt * 2.1;
     st.driftZ += st.windZ * dt * 2.1;
@@ -1211,7 +1323,7 @@ export function WeatherSkySystem() {
 
     // Update lights
     if (dirLightRef.current) {
-      const sunDist = 155;
+      const sunDist = 175;
       dirLightRef.current.position.set(
         st.sunLightDir.x * sunDist,
         st.sunLightDir.y * sunDist,
@@ -1227,9 +1339,9 @@ export function WeatherSkySystem() {
 
     if (fillLightRef.current) {
       fillLightRef.current.position.set(
-        -st.sunLightDir.x * 110,
+        -st.sunLightDir.x * 120,
         58,
-        -st.sunLightDir.z * 110
+        -st.sunLightDir.z * 120
       );
       fillLightRef.current.color.copy(tmpTargetHemiSky);
       fillLightRef.current.intensity = st.fillIntensity + flash * 0.55;
@@ -1264,6 +1376,24 @@ export function WeatherSkySystem() {
         renderOrder={-95}
       />
 
+      {/* Realistic Night Moon with Lunar Maria & Camera-Facing Silver Halo */}
+      <group ref={moonGroupRef} visible={false}>
+        <mesh
+          ref={moonHaloMeshRef}
+          geometry={moonHaloGeo}
+          material={moonHaloMat}
+          frustumCulled={false}
+          renderOrder={-92}
+        />
+        <mesh
+          ref={moonDiscMeshRef}
+          geometry={moonGeo}
+          material={moonMat}
+          frustumCulled={false}
+          renderOrder={-91}
+        />
+      </group>
+
       {/* Lightweight Drifting Volumetric-Style Cloud Deck */}
       <mesh
         ref={cloudMeshRef}
@@ -1293,21 +1423,21 @@ export function WeatherSkySystem() {
         renderOrder={21}
       />
 
-      {/* Primary Solar / Lunar Directional Light with Dynamic Shadows */}
+      {/* Primary Solar / Lunar Directional Light with Expanded 28° Site Shadow Frustum */}
       <directionalLight
         key={`sun-light-${qualityMode}`}
         ref={dirLightRef}
-        position={[70, 112, 80]}
+        position={[75, 118, 85]}
         intensity={2.2}
         castShadow
         shadow-mapSize-width={shadowMapSize}
         shadow-mapSize-height={shadowMapSize}
-        shadow-camera-left={-110}
-        shadow-camera-right={110}
-        shadow-camera-top={115}
-        shadow-camera-bottom={-115}
+        shadow-camera-left={-152}
+        shadow-camera-right={152}
+        shadow-camera-top={152}
+        shadow-camera-bottom={-152}
         shadow-camera-near={10}
-        shadow-camera-far={340}
+        shadow-camera-far={420}
         shadow-bias={-0.0004}
         shadow-normalBias={0.045}
       />

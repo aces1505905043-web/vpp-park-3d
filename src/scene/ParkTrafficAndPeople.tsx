@@ -2,44 +2,63 @@ import { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
 import { PARK_LAYOUT } from '../config/parkConfig';
+import {
+  MUNICIPAL_ROADS,
+  PEDESTRIAN_WALKWAYS,
+  buildFilletPolyline,
+  parcelToWorld,
+  rotateYaw,
+  samplePolylineAtS,
+  type RoadPolyline,
+} from '../config/siteGeometry';
 import { useParkStore } from '../store/useParkStore';
 import type { WeatherCondition } from '../types/vpp';
+import { getHeadlightGlowTexture, getTaillightGlowTexture } from './fxTextures';
 
 type SignalLightState = 'green' | 'yellow' | 'red';
+type SignalGroup = 'ew' | 'ns';
 type VehicleKind = 'sedan' | 'suv' | 'van';
+type RoadKey = keyof typeof MUNICIPAL_ROADS;
+
+interface StopLineSpec {
+  s: number;
+  group: SignalGroup;
+}
 
 interface RoadVehicleConfig {
   id: string;
-  axis: 'x' | 'z';
+  roadKey: RoadKey;
+  /** +1 沿参考线正向，-1 沿参考线反向 */
   dir: 1 | -1;
-  fixedCoord: number;
-  startCoord: number;
-  minCoord: number;
-  maxCoord: number;
-  stopLines: number[];
+  /** 横向车道偏移（m），正向靠右为正值，反向靠右为负值 */
+  laneOffset: number;
+  /** 初始弧长比例 (0..1) */
+  startFrac: number;
   maxSpeed: number;
   length: number;
   kind: VehicleKind;
   color: string;
+  stopLines: StopLineSpec[];
 }
 
 interface RoadVehicleState {
-  pos: number;
+  s: number;
   speed: number;
   wheelAngle: number;
   isBraking: boolean;
-}
-
-interface Point2D {
-  x: number;
-  z: number;
+  wx: number;
+  wz: number;
+  tx: number;
+  tz: number;
+  yaw: number;
 }
 
 interface PedestrianConfig {
   id: string;
-  loopIndex: number;
+  walkwayIndex: number;
   startFraction: number;
   direction: 1 | -1;
+  laneOffset: number;
   baseSpeed: number;
   topColor: string;
   pantsColor: string;
@@ -51,18 +70,13 @@ interface PedestrianConfig {
 }
 
 interface PedestrianRuntime {
-  dist: number;
+  s: number;
+  dir: 1 | -1;
   gaitPhase: number;
   umbrellaOpen: number;
   speedMult: number;
   activeScale: number;
   yaw: number;
-}
-
-interface ClosedLoopMetrics {
-  points: Point2D[];
-  segLengths: number[];
-  totalLength: number;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -83,6 +97,29 @@ function isRainyCondition(c: WeatherCondition): boolean {
   return c === 'light_rain' || c === 'heavy_rain' || c === 'thunderstorm';
 }
 
+/** 求解世界空间交汇路口中心在指定道路参考线上的最近弧长 s（初始化时计算一次） */
+function findClosestSOnPolyline(poly: RoadPolyline, worldTarget: [number, number, number]): number {
+  const tx = worldTarget[0];
+  const tz = worldTarget[2];
+  let bestDistSq = Infinity;
+  let bestS = 0;
+
+  for (let i = 0; i < poly.segments.length; i += 1) {
+    const seg = poly.segments[i];
+    const ax = seg.start[0];
+    const az = seg.start[1];
+    const proj = clamp((tx - ax) * seg.dir[0] + (tz - az) * seg.dir[1], 0, seg.length);
+    const px = ax + seg.dir[0] * proj;
+    const pz = az + seg.dir[1] * proj;
+    const dSq = (px - tx) * (px - tx) + (pz - tz) * (pz - tz);
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestS = seg.cumStart + proj;
+    }
+  }
+  return bestS;
+}
+
 /** 东西 / 南北互斥信号周期：16s 绿 → 3s 黄 → 0.8s 全红清空 → 对向绿 */
 const GREEN_SEC = 16;
 const YELLOW_SEC = 3;
@@ -101,347 +138,368 @@ function getTrafficPhase(clockSec: number): { ew: SignalLightState; ns: SignalLi
   return { ew: 'red', ns: 'red' };
 }
 
-/** 主十字路口 (44, 0, 88) 四座现代 L 型悬臂信号灯杆（中国标准对向远端布局） */
+/**
+ * 28° 斜角主交汇路口 parcel(52, 0, 130) 四座现代 L 型悬臂红绿灯杆
+ * 精准落位于斜角路口停止线外侧，零占用机动车道
+ */
 const TRAFFIC_POLES: Array<{
   id: string;
   position: [number, number, number];
   rotationY: number;
-  group: 'ew' | 'ns';
+  group: SignalGroup;
 }> = [
-  // SW 角：悬臂向东(+X)伸至南行车道上方，灯头朝北(-Z)供南行车辆观看
+  // SW 角：悬臂向 +u 伸至南行车道上方，灯头朝 -v 供南行车辆观看
   {
     id: 'pole-sw',
-    position: [PARK_LAYOUT.mainIntersection[0] - 9.2, 0, PARK_LAYOUT.mainIntersection[2] + 10.2],
-    rotationY: 0,
+    position: parcelToWorld(52 - 11.4, 0, 130 + 11.6),
+    rotationY: rotateYaw(0),
     group: 'ns',
   },
-  // NE 角：悬臂向西(-X)伸至北行车道上方，灯头朝南(+Z)供北行车辆观看
+  // NE 角：悬臂向 -u 伸至北行车道上方，灯头朝 +v 供北行车辆观看
   {
     id: 'pole-ne',
-    position: [PARK_LAYOUT.mainIntersection[0] + 9.2, 0, PARK_LAYOUT.mainIntersection[2] - 10.2],
-    rotationY: Math.PI,
+    position: parcelToWorld(52 + 11.4, 0, 130 - 11.6),
+    rotationY: rotateYaw(Math.PI),
     group: 'ns',
   },
-  // SE 角：悬臂向北(-Z)伸至东行车道上方，灯头朝西(-X)供东行车辆观看
+  // SE 角：悬臂向 -v 伸至东行车道上方，灯头朝 -u 供西南路东行车辆观看
   {
     id: 'pole-se',
-    position: [PARK_LAYOUT.mainIntersection[0] + 9.2, 0, PARK_LAYOUT.mainIntersection[2] + 10.2],
-    rotationY: Math.PI / 2,
+    position: parcelToWorld(52 + 11.4, 0, 130 + 12.2),
+    rotationY: rotateYaw(Math.PI / 2),
     group: 'ew',
   },
-  // NW 角：悬臂向南(+Z)伸至西行车道上方，灯头朝东(+X)供西行车辆观看
+  // NW 角：悬臂向 +v 伸至西行车道上方，灯头朝 +u 供西南路西行车辆观看
   {
     id: 'pole-nw',
-    position: [PARK_LAYOUT.mainIntersection[0] - 9.2, 0, PARK_LAYOUT.mainIntersection[2] - 10.2],
-    rotationY: -Math.PI / 2,
+    position: parcelToWorld(52 - 11.4, 0, 130 - 11.2),
+    rotationY: rotateYaw(-Math.PI / 2),
     group: 'ew',
   },
 ];
 
-/** 三面双向市政主路 14 辆写实过路车辆（严格靠右行驶 + 停止线对齐斑马线外缘不压线） */
+// 预先计算各条斜角/圆弧市政主路在主路口与东北路口的精确停止线弧长
+const MAIN_INTER_WORLD = PARK_LAYOUT.mainIntersection;
+const NE_INTER_WORLD = PARK_LAYOUT.northeastIntersection;
+
+const S_MAIN_SW = findClosestSOnPolyline(MUNICIPAL_ROADS.southwest, MAIN_INTER_WORLD);
+const S_MAIN_SE = findClosestSOnPolyline(MUNICIPAL_ROADS.southeast, MAIN_INTER_WORLD);
+const S_NE_SE = findClosestSOnPolyline(MUNICIPAL_ROADS.southeast, NE_INTER_WORLD);
+const S_NE_NE = findClosestSOnPolyline(MUNICIPAL_ROADS.northeast, NE_INTER_WORLD);
+const S_MAIN_RING = findClosestSOnPolyline(MUNICIPAL_ROADS.ringRoad, MAIN_INTER_WORLD);
+const S_NE_RING = findClosestSOnPolyline(MUNICIPAL_ROADS.ringRoad, NE_INTER_WORLD);
+
+/**
+ * 16 辆沿 28° 斜角与 R=24m 大圆弧市政主路行驶的过路车流：
+ * - ringRoad（4 辆）：沿西南与东北 R=24m 圆弧弯道丝滑过弯（内/外圈各 2 辆）
+ * - southwest（5 辆）：西南斜向大道双向贯通车流
+ * - southeast（4 辆）：东南兴园路双向车流（南行让出 u=46.6 外道给光储充进出车辆）
+ * - northeast（3 辆）：东北科创北路双向车流
+ */
 const ROAD_VEHICLES: RoadVehicleConfig[] = [
-  // --- 西南主路 z=+88（东行 +X，靠右南侧车道 z=90.4 / 94.0，斑马线西缘 x=31.8）---
+  // === 1. 三面大圆弧环园主干道 ringRoad（过 R=24m 西南/东北双圆弧弯道） ===
   {
-    id: 'sw-e1',
-    axis: 'x',
+    id: 'ring-cw-1',
+    roadKey: 'ringRoad',
     dir: 1,
-    fixedCoord: 90.4,
-    startCoord: -16,
-    minCoord: -112,
-    maxCoord: 126,
-    stopLines: [29.0],
-    maxSpeed: 12.2,
-    length: 4.4,
-    kind: 'sedan',
-    color: '#f1f5f9',
-  },
-  {
-    id: 'sw-e2',
-    axis: 'x',
-    dir: 1,
-    fixedCoord: 90.4,
-    startCoord: -76,
-    minCoord: -112,
-    maxCoord: 126,
-    stopLines: [29.0],
-    maxSpeed: 11.5,
-    length: 4.5,
-    kind: 'suv',
-    color: '#0284c7',
-  },
-  {
-    id: 'sw-e3',
-    axis: 'x',
-    dir: 1,
-    fixedCoord: 94.0,
-    startCoord: 4,
-    minCoord: -112,
-    maxCoord: 126,
-    stopLines: [29.0],
-    maxSpeed: 10.2,
-    length: 5.2,
-    kind: 'van',
-    color: '#f8fafc',
-  },
-  // --- 西南主路 z=+88（西行 -X，靠右北侧车道 z=85.6 / 82.0，斑马线东缘 x=56.2）---
-  {
-    id: 'sw-w1',
-    axis: 'x',
-    dir: -1,
-    fixedCoord: 85.6,
-    startCoord: 88,
-    minCoord: -112,
-    maxCoord: 126,
-    stopLines: [59.0],
-    maxSpeed: 12.0,
-    length: 4.5,
-    kind: 'suv',
-    color: '#cbd5e1',
-  },
-  {
-    id: 'sw-w2',
-    axis: 'x',
-    dir: -1,
-    fixedCoord: 85.6,
-    startCoord: -22,
-    minCoord: -112,
-    maxCoord: 126,
-    stopLines: [59.0],
-    maxSpeed: 12.5,
-    length: 4.4,
-    kind: 'sedan',
-    color: '#334155',
-  },
-  {
-    id: 'sw-w3',
-    axis: 'x',
-    dir: -1,
-    fixedCoord: 82.0,
-    startCoord: 112,
-    minCoord: -112,
-    maxCoord: 126,
-    stopLines: [59.0],
-    maxSpeed: 11.4,
-    length: 4.4,
-    kind: 'sedan',
-    color: '#059669',
-  },
-  // --- 东南主路 x=+44（南行 +Z，走内道 x=41.6，将外道 x=38.4 留给光储充进出车辆；斑马线北缘 z=74.8）---
-  {
-    id: 'se-s1',
-    axis: 'z',
-    dir: 1,
-    fixedCoord: 41.6,
-    startCoord: 28,
-    minCoord: -116,
-    maxCoord: 132,
-    stopLines: [-100.5, 72.2],
+    laneOffset: 2.5,
+    startFrac: 0.14,
     maxSpeed: 11.8,
     length: 4.4,
     kind: 'sedan',
-    color: '#94a3b8',
+    color: '#f1f5f9',
+    stopLines: [
+      { s: S_MAIN_RING - 24, group: 'ew' },
+      { s: S_NE_RING - 24, group: 'ns' },
+    ],
   },
   {
-    id: 'se-s2',
-    axis: 'z',
+    id: 'ring-cw-2',
+    roadKey: 'ringRoad',
     dir: 1,
-    fixedCoord: 41.6,
-    startCoord: -54,
-    minCoord: -116,
-    maxCoord: 132,
-    stopLines: [-100.5, 72.2],
+    laneOffset: 2.5,
+    startFrac: 0.62,
+    maxSpeed: 11.2,
+    length: 4.5,
+    kind: 'suv',
+    color: '#0284c7',
+    stopLines: [
+      { s: S_MAIN_RING - 24, group: 'ew' },
+      { s: S_NE_RING - 24, group: 'ns' },
+    ],
+  },
+  {
+    id: 'ring-ccw-1',
+    roadKey: 'ringRoad',
+    dir: -1,
+    laneOffset: -2.5,
+    startFrac: 0.86,
+    maxSpeed: 11.6,
+    length: 4.4,
+    kind: 'sedan',
+    color: '#10b981',
+    stopLines: [
+      { s: S_NE_RING + 24, group: 'ew' },
+      { s: S_MAIN_RING + 24, group: 'ns' },
+    ],
+  },
+  {
+    id: 'ring-ccw-2',
+    roadKey: 'ringRoad',
+    dir: -1,
+    laneOffset: -2.5,
+    startFrac: 0.42,
+    maxSpeed: 10.6,
+    length: 5.1,
+    kind: 'van',
+    color: '#f8fafc',
+    stopLines: [
+      { s: S_NE_RING + 24, group: 'ew' },
+      { s: S_MAIN_RING + 24, group: 'ns' },
+    ],
+  },
+
+  // === 2. 西南斜向大道 southwest（宽 18m，双向外道 ±5.8m，与 ringRoad 错车道并行） ===
+  {
+    id: 'sw-e1',
+    roadKey: 'southwest',
+    dir: 1,
+    laneOffset: 5.8,
+    startFrac: 0.22,
+    maxSpeed: 12.4,
+    length: 4.4,
+    kind: 'sedan',
+    color: '#e2e8f0',
+    stopLines: [{ s: S_MAIN_SW - 16.5, group: 'ew' }],
+  },
+  {
+    id: 'sw-e2',
+    roadKey: 'southwest',
+    dir: 1,
+    laneOffset: 5.8,
+    startFrac: 0.5,
+    maxSpeed: 11.5,
+    length: 4.5,
+    kind: 'suv',
+    color: '#334155',
+    stopLines: [{ s: S_MAIN_SW - 16.5, group: 'ew' }],
+  },
+  {
+    id: 'sw-e3',
+    roadKey: 'southwest',
+    dir: 1,
+    laneOffset: 5.8,
+    startFrac: 0.8,
     maxSpeed: 10.4,
     length: 5.2,
     kind: 'van',
     color: '#f8fafc',
+    stopLines: [{ s: S_MAIN_SW - 16.5, group: 'ew' }],
   },
-  // --- 东南主路 x=+44（北行 -Z，靠右东侧车道 x=46.4 / 49.4；斑马线南缘 z=101.2）---
+  {
+    id: 'sw-w1',
+    roadKey: 'southwest',
+    dir: -1,
+    laneOffset: -5.8,
+    startFrac: 0.84,
+    maxSpeed: 12.0,
+    length: 4.5,
+    kind: 'suv',
+    color: '#cbd5e1',
+    stopLines: [{ s: S_MAIN_SW + 16.5, group: 'ew' }],
+  },
+  {
+    id: 'sw-w2',
+    roadKey: 'southwest',
+    dir: -1,
+    laneOffset: -5.8,
+    startFrac: 0.34,
+    maxSpeed: 12.2,
+    length: 4.4,
+    kind: 'sedan',
+    color: '#059669',
+    stopLines: [{ s: S_MAIN_SW + 16.5, group: 'ew' }],
+  },
+
+  // === 3. 东南主路 southeast（北行外道 +5.4m，南行内道 -2.5m 避让光储充 u=46.6 外道） ===
   {
     id: 'se-n1',
-    axis: 'z',
-    dir: -1,
-    fixedCoord: 46.4,
-    startCoord: 118,
-    minCoord: -116,
-    maxCoord: 132,
-    stopLines: [103.8, -74.5],
-    maxSpeed: 12.1,
+    roadKey: 'southeast',
+    dir: 1,
+    laneOffset: 5.4,
+    startFrac: 0.12,
+    maxSpeed: 12.2,
     length: 4.5,
     kind: 'suv',
     color: '#f1f5f9',
+    stopLines: [
+      { s: S_MAIN_SE - 16.5, group: 'ns' },
+      { s: S_NE_SE - 16.5, group: 'ns' },
+    ],
   },
   {
     id: 'se-n2',
-    axis: 'z',
-    dir: -1,
-    fixedCoord: 46.4,
-    startCoord: 12,
-    minCoord: -116,
-    maxCoord: 132,
-    stopLines: [103.8, -74.5],
+    roadKey: 'southeast',
+    dir: 1,
+    laneOffset: 5.4,
+    startFrac: 0.56,
     maxSpeed: 11.8,
     length: 4.4,
     kind: 'sedan',
     color: '#0369a1',
+    stopLines: [
+      { s: S_MAIN_SE - 16.5, group: 'ns' },
+      { s: S_NE_SE - 16.5, group: 'ns' },
+    ],
   },
   {
-    id: 'se-n3',
-    axis: 'z',
+    id: 'se-s1',
+    roadKey: 'southeast',
     dir: -1,
-    fixedCoord: 49.4,
-    startCoord: -32,
-    minCoord: -116,
-    maxCoord: 132,
-    stopLines: [103.8, -74.5],
-    maxSpeed: 11.2,
-    length: 4.5,
-    kind: 'suv',
-    color: '#475569',
+    laneOffset: -2.5,
+    startFrac: 0.88,
+    maxSpeed: 11.8,
+    length: 4.4,
+    kind: 'sedan',
+    color: '#94a3b8',
+    stopLines: [
+      { s: S_NE_SE + 16.5, group: 'ns' },
+      { s: S_MAIN_SE + 16.5, group: 'ns' },
+    ],
   },
-  // --- 东北主路 z=-88（双向车道 z=-85.8 东行 / z=-90.2 西行）---
   {
-    id: 'ne-e1',
-    axis: 'x',
-    dir: 1,
-    fixedCoord: -85.8,
-    startCoord: -36,
-    minCoord: -112,
-    maxCoord: 126,
-    stopLines: [30.0],
+    id: 'se-s2',
+    roadKey: 'southeast',
+    dir: -1,
+    laneOffset: -2.5,
+    startFrac: 0.44,
     maxSpeed: 10.6,
     length: 5.2,
     kind: 'van',
     color: '#f8fafc',
+    stopLines: [
+      { s: S_NE_SE + 16.5, group: 'ns' },
+      { s: S_MAIN_SE + 16.5, group: 'ns' },
+    ],
   },
+
+  // === 4. 东北主路 northeast（双向外道 ±5.2m） ===
   {
-    id: 'ne-e2',
-    axis: 'x',
+    id: 'ne-e1',
+    roadKey: 'northeast',
     dir: 1,
-    fixedCoord: -85.8,
-    startCoord: 68,
-    minCoord: -112,
-    maxCoord: 126,
-    stopLines: [30.0],
-    maxSpeed: 11.8,
+    laneOffset: 5.2,
+    startFrac: 0.2,
+    maxSpeed: 11.6,
     length: 4.4,
     kind: 'sedan',
     color: '#e2e8f0',
+    stopLines: [{ s: S_NE_NE - 16.5, group: 'ew' }],
+  },
+  {
+    id: 'ne-e2',
+    roadKey: 'northeast',
+    dir: 1,
+    laneOffset: 5.2,
+    startFrac: 0.72,
+    maxSpeed: 10.5,
+    length: 5.2,
+    kind: 'van',
+    color: '#f8fafc',
+    stopLines: [{ s: S_NE_NE - 16.5, group: 'ew' }],
   },
   {
     id: 'ne-w1',
-    axis: 'x',
+    roadKey: 'northeast',
     dir: -1,
-    fixedCoord: -90.2,
-    startCoord: 82,
-    minCoord: -112,
-    maxCoord: 126,
-    stopLines: [58.0],
+    laneOffset: -5.2,
+    startFrac: 0.78,
     maxSpeed: 12.0,
     length: 4.5,
     kind: 'suv',
     color: '#0ea5e9',
+    stopLines: [{ s: S_NE_NE + 16.5, group: 'ew' }],
   },
 ];
 
-/** 5 条经碰撞校验的园区闭合人行步道（精准避开 1#~8# 楼体、草坪岛、树阵、储能站与光储充车棚） */
-const RAW_WALK_LOOPS: Point2D[][] = [
-  // Loop 0: 1# 西南门户石材广场 & 东侧迎宾步道（5人，精准绕开 [21.5,68.2] 树岛与东侧内部车行道）
-  [
-    { x: -20.0, z: 75.2 },
-    { x: 28.0, z: 75.2 },
-    { x: 28.0, z: 52.8 },
-    { x: 14.8, z: 52.8 },
-    { x: 14.8, z: 73.2 },
-    { x: -20.0, z: 73.2 },
-  ],
-  // Loop 1: 1# / 3# 阳光中庭活力广场环线（4人，精准避开中部车行道与景树）
-  [
-    { x: -0.8, z: 35.0 },
-    { x: 22.2, z: 35.0 },
-    { x: 22.2, z: 45.6 },
-    { x: -0.8, z: 45.6 },
-  ],
-  // Loop 2: 2# 综合运维广场西侧庭院环线（4人，环绕 [8.5,-24.5] 与 [8.5,-34] 景观乔木）
-  [
-    { x: 5.6, z: -22.0 },
-    { x: 11.4, z: -22.0 },
-    { x: 11.4, z: -48.0 },
-    { x: 10.2, z: -48.0 },
-    { x: 10.2, z: -39.5 },
-    { x: 5.6, z: -39.5 },
-  ],
-  // Loop 3: 4#～5#～6# 厂房人行通道环线（4人）
-  [
-    { x: -30.2, z: 4.0 },
-    { x: 10.0, z: 4.0 },
-    { x: 10.0, z: -19.5 },
-    { x: -30.2, z: -19.5 },
-  ],
-  // Loop 4: 6#～7# 楼间与西侧绿道环线（3人）
-  [
-    { x: -30.2, z: -19.6 },
-    { x: 6.4, z: -19.6 },
-    { x: 6.4, z: -40.5 },
-    { x: -30.2, z: -40.5 },
-  ],
+/**
+ * 5 条 28° 零穿模园区人行步道：
+ * - 直接消费 siteGeometry.ts 的 PEDESTRIAN_WALKWAYS.southeastPromenade 与 plazaArc
+ * - 补充 3 条贴合内部路缘石退界的林荫人行道（经 OBB 退界校验，距全部建筑/车行道留足安全裕度）
+ */
+const PARK_WALKWAYS: RoadPolyline[] = [
+  // 0: 东南红线内侧林荫步道（外扩于 u=42.2，零碰撞）
+  PEDESTRIAN_WALKWAYS.southeastPromenade,
+  // 1: 1# 门户扇形圆弧广场步道
+  PEDESTRIAN_WALKWAYS.plazaArc,
+  // 2: 园区内部主纵道东侧林荫人行道（位于 u=15 车行道东缘与东排建筑西缘之间安全带 u=20.4）
+  buildFilletPolyline(
+    [
+      [20.4, -62],
+      [20.4, 68],
+    ],
+    0,
+    8,
+    { id: 'walk_spine_east', label: '内部主纵道人行道', width: 2.0, inParcelFrame: true }
+  ),
+  // 3: 3# / 1# 门户大道南缘人行道（位于 v=74 车行道南缘与 1# 北缘 v>=83.5 之间安全带 v=79.2）
+  buildFilletPolyline(
+    [
+      [-26, 79.2],
+      [36, 79.2],
+    ],
+    0,
+    8,
+    { id: 'walk_gateway', label: '1# 门户大道人行道', width: 2.0, inParcelFrame: true }
+  ),
+  // 4: 4# / 5# 厂房间路缘人行道（位于 v=11.5 车行道北缘与 5# 南缘 v=5.0 之间安全带 v=6.4）
+  buildFilletPolyline(
+    [
+      [-28, 6.4],
+      [9.5, 6.4],
+    ],
+    0,
+    8,
+    { id: 'walk_factory_b5', label: '4#-5# 厂区路缘步道', width: 1.8, inParcelFrame: true }
+  ),
 ];
 
-const WALK_LOOPS: ClosedLoopMetrics[] = RAW_WALK_LOOPS.map((points) => {
-  const segLengths: number[] = [];
-  let totalLength = 0;
-  for (let i = 0; i < points.length; i += 1) {
-    const a = points[i];
-    const b = points[(i + 1) % points.length];
-    const len = Math.hypot(b.x - a.x, b.z - a.z);
-    segLengths.push(len);
-    totalLength += len;
-  }
-  return { points, segLengths, totalLength };
-});
-
-const UMBRELLA_PALETTE = [
-  '#38bdf8', // 晴空蓝
-  '#facc15', // 明黄
-  '#2dd4bf', // 薄荷青
-  '#f8fafc', // 象牙白
-  '#1e3a8a', // 深藏青
-];
-
+const UMBRELLA_PALETTE = ['#38bdf8', '#facc15', '#2dd4bf', '#f8fafc', '#1e3a8a'];
 const TOP_COLORS = [
-  '#f8fafc', // 简约白衬衫
-  '#1e3a5f', // 商务藏青西装
-  '#0f766e', // 青碧休闲夹克
-  '#475569', // 都市深灰外套
-  '#3b82f6', // 清爽晴蓝针织
-  '#d6c7b2', // 浅卡其风衣
-  '#e11d48', // 珊瑚红开衫
-  '#334155', // 墨灰马甲
+  '#f8fafc',
+  '#1e3a5f',
+  '#0f766e',
+  '#475569',
+  '#3b82f6',
+  '#d6c7b2',
+  '#e11d48',
+  '#334155',
 ];
-
 const PANTS_COLORS = ['#1e293b', '#334155', '#0f172a', '#475569', '#3f3f46'];
 const SKIN_COLORS = ['#f3c8a8', '#e8b996', '#f0c4a2'];
 
-/** 20 名园区漫步小人配置（5 + 4 + 4 + 4 + 3 = 20） */
+/** 22 名园区漫步打伞小人配置（6 + 6 + 4 + 3 + 3 = 22） */
 const PEDESTRIAN_CONFIGS: PedestrianConfig[] = (() => {
-  const counts = [5, 4, 4, 4, 3];
+  const counts = [6, 6, 4, 3, 3];
   const list: PedestrianConfig[] = [];
   let idx = 0;
-  for (let loopIndex = 0; loopIndex < counts.length; loopIndex += 1) {
-    const count = counts[loopIndex];
+  for (let wIdx = 0; wIdx < counts.length; wIdx += 1) {
+    const count = counts[wIdx];
     for (let k = 0; k < count; k += 1) {
+      const dir: 1 | -1 = idx % 2 === 0 ? 1 : -1;
       list.push({
         id: `ped-${idx + 1}`,
-        loopIndex,
-        startFraction: (k + 0.25) / count,
-        direction: idx % 2 === 0 ? 1 : -1,
-        baseSpeed: 1.32 + ((idx * 17) % 10) * 0.04,
+        walkwayIndex: wIdx,
+        startFraction: (k + 0.5) / count,
+        direction: dir,
+        laneOffset: dir * (0.42 + (k % 2) * 0.24),
+        baseSpeed: 1.3 + ((idx * 17) % 10) * 0.04,
         topColor: TOP_COLORS[idx % TOP_COLORS.length],
         pantsColor: PANTS_COLORS[idx % PANTS_COLORS.length],
         skinColor: SKIN_COLORS[idx % SKIN_COLORS.length],
         umbrellaColor: UMBRELLA_PALETTE[idx % UMBRELLA_PALETTE.length],
         umbrellaRate: 2.4 + (idx % 5) * 0.32,
         heightScale: 0.94 + (idx % 5) * 0.035,
-        // 夜间 22:00-06:30 仅保留一半（10 名值班/夜归人员）
         nightActive: idx % 2 === 0,
       });
       idx += 1;
@@ -450,43 +508,54 @@ const PEDESTRIAN_CONFIGS: PedestrianConfig[] = (() => {
   return list;
 })();
 
-function sampleClosedLoop(
-  loop: ClosedLoopMetrics,
-  dist: number,
-  direction: 1 | -1,
-  out: { x: number; z: number; yaw: number }
+const SMOOTH_OUT = { wx: 0, wz: 0, tx: 0, tz: 1, yaw: 0 };
+
+/** 沿道路参考线平滑采样世界坐标与圆弧中心差分切向航向（过 R=24m 圆弧弯道零抖动、零漂移） */
+function sampleSmoothRoadPose(
+  poly: RoadPolyline,
+  s: number,
+  laneOffset: number,
+  dir: 1 | -1,
+  out: typeof SMOOTH_OUT
 ): void {
-  const total = loop.totalLength;
-  const wrapped = ((dist % total) + total) % total;
-  let remain = wrapped;
-  const count = loop.points.length;
-  for (let i = 0; i < count; i += 1) {
-    const segLen = loop.segLengths[i];
-    if (remain <= segLen || i === count - 1) {
-      const t = segLen > 0.0001 ? clamp(remain / segLen, 0, 1) : 0;
-      const a = loop.points[i];
-      const b = loop.points[(i + 1) % count];
-      out.x = a.x + (b.x - a.x) * t;
-      out.z = a.z + (b.z - a.z) * t;
-      const dx = (b.x - a.x) * direction;
-      const dz = (b.z - a.z) * direction;
-      out.yaw = Math.atan2(dx, dz);
-      return;
-    }
-    remain -= segLen;
+  const total = poly.totalLength;
+  const center = samplePolylineAtS(poly, s, laneOffset, 0.04);
+  const eps = 0.85;
+  const sPrev = clamp(s - eps, 0, total);
+  const sNext = clamp(s + eps, 0, total);
+  const pPrev = samplePolylineAtS(poly, sPrev, laneOffset, 0.04);
+  const pNext = samplePolylineAtS(poly, sNext, laneOffset, 0.04);
+
+  let dx = (pNext.pos[0] - pPrev.pos[0]) * dir;
+  let dz = (pNext.pos[2] - pPrev.pos[2]) * dir;
+  const len = Math.hypot(dx, dz);
+  if (len > 1e-4) {
+    dx /= len;
+    dz /= len;
+  } else {
+    dx = center.tangent[0] * dir;
+    dz = center.tangent[1] * dir;
   }
+
+  out.wx = center.pos[0];
+  out.wz = center.pos[2];
+  out.tx = dx;
+  out.tz = dz;
+  out.yaw = Math.atan2(dx, dz);
 }
 
-const PED_SAMPLE = { x: 0, z: 0, yaw: 0 };
-
 /**
- * 市政红绿灯过路车流 + 园区漫步打伞小人系统
- * - 主十字路口 (44, 0, 88) 4 座 L 型悬臂信号灯（16s绿 → 3s黄 → 红 东西/南北互斥）
- * - 14 辆写实轿车/SUV/小型物流厢货在三面市政主路双向行驶，遇红灯平滑减速刹停排队，入夜亮大灯/尾灯
- * - 20 名现代立体漫步小人沿 5 条园区步道自然摆臂迈腿；雨天抬手平滑撑开彩色小雨伞且步速提至 1.25x；深夜人数柔和减半
+ * 28° 斜角与圆弧市政红绿灯车流 + 外扩零穿模打伞行人系统
+ * - 全部 16 辆过路车沿 siteGeometry.ts 的 MUNICIPAL_ROADS（ringRoad / southwest / southeast / northeast）丝滑行驶
+ * - 过西南角与东北角 R=24m 圆弧弯道自然转向、零漂移、零穿模；保留路口红绿灯排队与跟车防追尾
+ * - 车辆换装圆润流线 LED 前大灯 + 贯穿圆角尾灯 + 柔边径向渐隐地面光晕（零硬边色块）
+ * - 22 名漫步小人消费外扩后的 PEDESTRIAN_WALKWAYS 与园区路缘步道，雨天自动撑伞、夜间活跃度柔和减半
  */
 export function ParkTrafficAndPeople() {
   const assets = useMemo(() => {
+    const headlightGlowTex = getHeadlightGlowTexture();
+    const taillightGlowTex = getTaillightGlowTexture();
+
     // 1. 交通信号灯共享材质与几何体
     const poleSteelMat = new THREE.MeshStandardMaterial({
       color: '#334155',
@@ -542,18 +611,45 @@ export function ParkTrafficAndPeople() {
       metalness: 0.25,
     });
     const headlightMat = new THREE.MeshStandardMaterial({
-      color: '#fffbeb',
+      color: '#fffdf5',
       emissive: new THREE.Color('#fef3c7'),
       emissiveIntensity: 0.5,
-      roughness: 0.15,
+      roughness: 0.14,
     });
-    const headlightBeamMat = new THREE.MeshBasicMaterial({
-      color: '#fef9c3',
+    const drlMat = new THREE.MeshStandardMaterial({
+      color: '#f8fafc',
+      emissive: new THREE.Color('#e0f2fe'),
+      emissiveIntensity: 0.7,
+      roughness: 0.18,
+    });
+
+    // 柔边径向渐隐路面光晕共享材质（绝无长方硬边，零 PointLight 负担）
+    const headlightGlowMat = new THREE.MeshBasicMaterial({
+      map: headlightGlowTex,
+      color: '#fffbeb',
       transparent: true,
       opacity: 0,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    const taillightGlowCruiseMat = new THREE.MeshBasicMaterial({
+      map: taillightGlowTex,
+      color: '#ef4444',
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+    });
+    const taillightGlowBrakeMat = new THREE.MeshBasicMaterial({
+      map: taillightGlowTex,
+      color: '#ff4d4f',
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
     });
 
     const vehicleBodyMats = ROAD_VEHICLES.map(
@@ -570,7 +666,7 @@ export function ParkTrafficAndPeople() {
           color: '#dc2626',
           emissive: new THREE.Color('#ef4444'),
           emissiveIntensity: 0.4,
-          roughness: 0.2,
+          roughness: 0.18,
         })
     );
 
@@ -588,11 +684,26 @@ export function ParkTrafficAndPeople() {
     wheelGeo.rotateZ(Math.PI / 2);
     const rimGeo = new THREE.CylinderGeometry(0.18, 0.18, 0.26, 8);
     rimGeo.rotateZ(Math.PI / 2);
-    const lightBarGeo = new THREE.BoxGeometry(1.54, 0.11, 0.08);
-    const beamConeGeo = new THREE.PlaneGeometry(2.8, 6.2);
-    beamConeGeo.rotateX(-Math.PI / 2);
 
-    // 3. 20 名漫步小人 + 雨伞共享几何体与材质
+    // 圆润流线 LED 前大灯与贯穿式圆角尾灯几何体
+    const headlightPodGeo = new THREE.CapsuleGeometry(0.048, 0.26, 5, 10);
+    headlightPodGeo.rotateZ(Math.PI / 2);
+    const drlStripGeo = new THREE.CapsuleGeometry(0.018, 1.1, 4, 8);
+    drlStripGeo.rotateZ(Math.PI / 2);
+    const taillightBarGeo = new THREE.CapsuleGeometry(0.03, 1.44, 5, 10);
+    taillightBarGeo.rotateZ(Math.PI / 2);
+    const taillightPodGeo = new THREE.SphereGeometry(0.056, 10, 8);
+    taillightPodGeo.scale(1.38, 0.72, 0.62);
+
+    // 贴地柔边光晕平面（rotateX(-PI/2) + rotateY(PI) 使暖白光束从车头沿 +Z 柔和铺开）
+    const headGlowGeo = new THREE.PlaneGeometry(3.0, 5.1);
+    headGlowGeo.rotateX(-Math.PI / 2);
+    headGlowGeo.rotateY(Math.PI);
+
+    const tailGlowGeo = new THREE.PlaneGeometry(2.35, 1.85);
+    tailGlowGeo.rotateX(-Math.PI / 2);
+
+    // 3. 22 名漫步打伞小人共享几何体与材质
     const hairMat = new THREE.MeshStandardMaterial({
       color: '#1e293b',
       roughness: 0.78,
@@ -661,7 +772,10 @@ export function ParkTrafficAndPeople() {
       rimMat,
       vanStripeMat,
       headlightMat,
-      headlightBeamMat,
+      drlMat,
+      headlightGlowMat,
+      taillightGlowCruiseMat,
+      taillightGlowBrakeMat,
       vehicleBodyMats,
       vehicleTailMats,
       sedanLowerGeo,
@@ -676,8 +790,12 @@ export function ParkTrafficAndPeople() {
       vanStripeGeo,
       wheelGeo,
       rimGeo,
-      lightBarGeo,
-      beamConeGeo,
+      headlightPodGeo,
+      drlStripGeo,
+      taillightBarGeo,
+      taillightPodGeo,
+      headGlowGeo,
+      tailGlowGeo,
       hairMat,
       shoeMat,
       umbrellaShaftMat,
@@ -720,7 +838,10 @@ export function ParkTrafficAndPeople() {
       assets.rimMat.dispose();
       assets.vanStripeMat.dispose();
       assets.headlightMat.dispose();
-      assets.headlightBeamMat.dispose();
+      assets.drlMat.dispose();
+      assets.headlightGlowMat.dispose();
+      assets.taillightGlowCruiseMat.dispose();
+      assets.taillightGlowBrakeMat.dispose();
       assets.vehicleBodyMats.forEach((m) => m.dispose());
       assets.vehicleTailMats.forEach((m) => m.dispose());
       assets.sedanLowerGeo.dispose();
@@ -735,8 +856,12 @@ export function ParkTrafficAndPeople() {
       assets.vanStripeGeo.dispose();
       assets.wheelGeo.dispose();
       assets.rimGeo.dispose();
-      assets.lightBarGeo.dispose();
-      assets.beamConeGeo.dispose();
+      assets.headlightPodGeo.dispose();
+      assets.drlStripGeo.dispose();
+      assets.taillightBarGeo.dispose();
+      assets.taillightPodGeo.dispose();
+      assets.headGlowGeo.dispose();
+      assets.tailGlowGeo.dispose();
       assets.hairMat.dispose();
       assets.shoeMat.dispose();
       assets.umbrellaShaftMat.dispose();
@@ -758,41 +883,53 @@ export function ParkTrafficAndPeople() {
     };
   }, [assets]);
 
-  // 交通灯仿真时钟 & 车流状态
+  // 交通灯仿真时钟 & 16 辆车状态初始化
   const signalClockRef = useRef<number>(4.5);
   const vehicleStatesRef = useRef<RoadVehicleState[]>([]);
   if (vehicleStatesRef.current.length === 0) {
-    vehicleStatesRef.current = ROAD_VEHICLES.map((cfg) => ({
-      pos: cfg.startCoord,
-      speed: cfg.maxSpeed * 0.72,
-      wheelAngle: 0,
-      isBraking: false,
-    }));
+    vehicleStatesRef.current = ROAD_VEHICLES.map((cfg) => {
+      const poly = MUNICIPAL_ROADS[cfg.roadKey];
+      const s = cfg.startFrac * poly.totalLength;
+      sampleSmoothRoadPose(poly, s, cfg.laneOffset, cfg.dir, SMOOTH_OUT);
+      return {
+        s,
+        speed: cfg.maxSpeed * 0.72,
+        wheelAngle: 0,
+        isBraking: false,
+        wx: SMOOTH_OUT.wx,
+        wz: SMOOTH_OUT.wz,
+        tx: SMOOTH_OUT.tx,
+        tz: SMOOTH_OUT.tz,
+        yaw: SMOOTH_OUT.yaw,
+      };
+    });
   }
 
   const vehicleGroupRefs = useRef<(THREE.Group | null)[]>(Array(ROAD_VEHICLES.length).fill(null));
   const vehicleWheelRefs = useRef<(THREE.Group | null)[][]>(
     Array.from({ length: ROAD_VEHICLES.length }, () => [null, null, null, null])
   );
-  const vehicleBeamRefs = useRef<(THREE.Mesh | null)[]>(Array(ROAD_VEHICLES.length).fill(null));
+  const vehicleHeadGlowRefs = useRef<(THREE.Mesh | null)[]>(Array(ROAD_VEHICLES.length).fill(null));
+  const vehicleTailGlowRefs = useRef<(THREE.Mesh | null)[]>(Array(ROAD_VEHICLES.length).fill(null));
 
-  // 20 名漫步小人运行时状态与骨骼节点引用
+  // 22 名漫步小人运行时状态与骨骼节点引用
   const pedStatesRef = useRef<PedestrianRuntime[]>([]);
   if (pedStatesRef.current.length === 0) {
     const initRain = isRainyCondition(useParkStore.getState().telemetry.weather.condition);
     const initHour = useParkStore.getState().simulatedHour;
     const initLateNight = initHour >= 22 || initHour < 6.5;
     pedStatesRef.current = PEDESTRIAN_CONFIGS.map((cfg, i) => {
-      const loop = WALK_LOOPS[cfg.loopIndex];
-      const startDist = cfg.startFraction * loop.totalLength;
-      sampleClosedLoop(loop, startDist, cfg.direction, PED_SAMPLE);
+      const walkway = PARK_WALKWAYS[cfg.walkwayIndex];
+      const startS = clamp(cfg.startFraction * walkway.totalLength, 1, walkway.totalLength - 1);
+      sampleSmoothRoadPose(walkway, startS, cfg.laneOffset, cfg.direction, SMOOTH_OUT);
       return {
-        dist: startDist,
+        s: startS,
+        dir: cfg.direction,
         gaitPhase: i * 1.15,
         umbrellaOpen: initRain ? 1 : 0,
         speedMult: initRain ? 1.25 : 1.0,
         activeScale: initLateNight && !cfg.nightActive ? 0 : 1,
-        yaw: PED_SAMPLE.yaw,
+        yaw: SMOOTH_OUT.yaw,
       };
     });
   }
@@ -800,16 +937,10 @@ export function ParkTrafficAndPeople() {
   const pedRootRefs = useRef<(THREE.Group | null)[]>(Array(PEDESTRIAN_CONFIGS.length).fill(null));
   const pedBodyRefs = useRef<(THREE.Group | null)[]>(Array(PEDESTRIAN_CONFIGS.length).fill(null));
   const pedLeftArmRefs = useRef<(THREE.Group | null)[]>(Array(PEDESTRIAN_CONFIGS.length).fill(null));
-  const pedRightArmRefs = useRef<(THREE.Group | null)[]>(
-    Array(PEDESTRIAN_CONFIGS.length).fill(null)
-  );
+  const pedRightArmRefs = useRef<(THREE.Group | null)[]>(Array(PEDESTRIAN_CONFIGS.length).fill(null));
   const pedLeftLegRefs = useRef<(THREE.Group | null)[]>(Array(PEDESTRIAN_CONFIGS.length).fill(null));
-  const pedRightLegRefs = useRef<(THREE.Group | null)[]>(
-    Array(PEDESTRIAN_CONFIGS.length).fill(null)
-  );
-  const pedUmbrellaRefs = useRef<(THREE.Group | null)[]>(
-    Array(PEDESTRIAN_CONFIGS.length).fill(null)
-  );
+  const pedRightLegRefs = useRef<(THREE.Group | null)[]>(Array(PEDESTRIAN_CONFIGS.length).fill(null));
+  const pedUmbrellaRefs = useRef<(THREE.Group | null)[]>(Array(PEDESTRIAN_CONFIGS.length).fill(null));
 
   useFrame((state, rawDelta) => {
     const dt = Math.min(rawDelta, 0.06);
@@ -820,8 +951,9 @@ export function ParkTrafficAndPeople() {
 
     const altDeg = telemetry.solar.altitudeDeg;
     const nightFactor = clamp((7 - altDeg) / 11, 0, 1);
+    const showRoadGlow = nightFactor > 0.06;
 
-    // ==================== 1. 主十字路口红绿灯相位更新 ====================
+    // ==================== 1. 28° 斜角主路口红绿灯相位更新 ====================
     signalClockRef.current = (signalClockRef.current + motionDt) % FULL_CYCLE;
     const phase = getTrafficPhase(signalClockRef.current);
     const onGlow = lerp(2.2, 3.6, nightFactor);
@@ -834,61 +966,68 @@ export function ParkTrafficAndPeople() {
     assets.nsYellowMat.emissiveIntensity = phase.ns === 'yellow' ? onGlow : offGlow;
     assets.nsGreenMat.emissiveIntensity = phase.ns === 'green' ? onGlow : offGlow;
 
-    // 车辆共享大灯 & 夜间路面光束
-    assets.headlightMat.emissiveIntensity = lerp(0.35, 3.0, nightFactor);
-    assets.headlightBeamMat.opacity = nightFactor * 0.22;
+    // 车辆共享流线大灯 & 柔边路面光晕（白昼自动隐匿，黄昏/夜间柔和渐亮）
+    assets.headlightMat.emissiveIntensity = lerp(0.35, 2.75, nightFactor);
+    assets.drlMat.emissiveIntensity = lerp(0.55, 2.1, nightFactor);
+    assets.headlightGlowMat.opacity = nightFactor * 0.34;
+    assets.taillightGlowCruiseMat.opacity = nightFactor * 0.24;
+    assets.taillightGlowBrakeMat.opacity = nightFactor * 0.44;
 
-    // ==================== 2. 14 辆市政过路车流（红绿灯刹停排队 + 车距跟随） ====================
+    // ==================== 2. 16 辆斜角与 R=24m 圆弧过路车流 ====================
     const vStates = vehicleStatesRef.current;
     for (let i = 0; i < ROAD_VEHICLES.length; i += 1) {
       const cfg = ROAD_VEHICLES[i];
       const st = vStates[i];
-      const span = cfg.maxCoord - cfg.minCoord;
-      const mySignal = cfg.axis === 'x' ? phase.ew : phase.ns;
+      const poly = MUNICIPAL_ROADS[cfg.roadKey];
+      const totalLen = poly.totalLength;
 
       let targetSpeed = cfg.maxSpeed;
 
-      // 2A. 路口停止线红灯/黄灯检测
-      for (let s = 0; s < cfg.stopLines.length; s += 1) {
-        const stopLine = cfg.stopLines[s];
-        const distToStop = (stopLine - st.pos) * cfg.dir;
-        if (distToStop > 0 && distToStop < 28) {
-          const mustStop = mySignal === 'red' || (mySignal === 'yellow' && distToStop > 5.5);
+      // 2A. 路口停止线红灯/黄灯精确检测
+      for (let k = 0; k < cfg.stopLines.length; k += 1) {
+        const stopSpec = cfg.stopLines[k];
+        const sig = stopSpec.group === 'ew' ? phase.ew : phase.ns;
+        const distToStop = (stopSpec.s - st.s) * cfg.dir;
+        if (distToStop > 0 && distToStop < 30) {
+          const mustStop = sig === 'red' || (sig === 'yellow' && distToStop > 6.0);
           if (mustStop) {
-            const stopDist = Math.max(0, distToStop - 1.1);
-            const vStop = stopDist <= 0.15 ? 0 : Math.sqrt(stopDist * 2 * 3.4);
+            const stopDist = Math.max(0, distToStop - 1.2);
+            const vStop = stopDist <= 0.18 ? 0 : Math.sqrt(stopDist * 2 * 3.4);
             if (vStop < targetSpeed) targetSpeed = vStop;
           }
         }
       }
 
-      // 2B. 同车道前车间距检测（自动排队不追尾）
-      let minGap = 999;
-      let leadLength = 4.5;
+      // 2B. 全局 3D 世界坐标前向视野跟车防撞（同时涵盖同线排队与跨线共道礼让）
+      let minForwardGap = 999;
+      let leadLen = 4.5;
       for (let j = 0; j < ROAD_VEHICLES.length; j += 1) {
         if (i === j) continue;
-        const otherCfg = ROAD_VEHICLES[j];
-        if (
-          otherCfg.axis !== cfg.axis ||
-          otherCfg.dir !== cfg.dir ||
-          Math.abs(otherCfg.fixedCoord - cfg.fixedCoord) > 0.5
-        ) {
-          continue;
-        }
-        let rawDelta = (vStates[j].pos - st.pos) * cfg.dir;
-        if (rawDelta <= 0) rawDelta += span;
-        if (rawDelta < minGap) {
-          minGap = rawDelta;
-          leadLength = otherCfg.length;
+        const other = vStates[j];
+        const dx = other.wx - st.wx;
+        const dz = other.wz - st.wz;
+        const distSq = dx * dx + dz * dz;
+        if (distSq > 26 * 26) continue;
+
+        const headingDot = st.tx * other.tx + st.tz * other.tz;
+        if (headingDot < 0.65) continue;
+
+        const forwardDist = dx * st.tx + dz * st.tz;
+        if (forwardDist <= 0.2) continue;
+
+        const lateralDist = Math.abs(-dx * st.tz + dz * st.tx);
+        if (lateralDist < 2.25 && forwardDist < minForwardGap) {
+          minForwardGap = forwardDist;
+          leadLen = ROAD_VEHICLES[j].length;
         }
       }
 
-      const safeGap = (cfg.length + leadLength) * 0.5 + 3.8;
-      if (minGap < 24) {
+      const safeGap = (cfg.length + leadLen) * 0.5 + 4.2;
+      if (minForwardGap < 25) {
         const vFollow =
-          minGap <= safeGap
+          minForwardGap <= safeGap
             ? 0
-            : cfg.maxSpeed * clamp((minGap - safeGap) / (24 - safeGap), 0, 1);
+            : cfg.maxSpeed * clamp((minForwardGap - safeGap) / (25 - safeGap), 0, 1);
         if (vFollow < targetSpeed) targetSpeed = vFollow;
       }
 
@@ -897,35 +1036,44 @@ export function ParkTrafficAndPeople() {
           st.speed = Math.min(targetSpeed, st.speed + 5.6 * motionDt);
           st.isBraking = false;
         } else if (st.speed > targetSpeed) {
-          const decel = st.speed - targetSpeed > 2 ? 9.0 : 6.2;
+          const decel = st.speed - targetSpeed > 2 ? 9.2 : 6.4;
           st.speed = Math.max(targetSpeed, st.speed - decel * motionDt);
           st.isBraking = true;
         } else {
           st.isBraking = st.speed < 0.35;
         }
 
-        st.pos += st.speed * cfg.dir * motionDt;
-        if (cfg.dir === 1 && st.pos > cfg.maxCoord) {
-          st.pos = cfg.minCoord + (st.pos - cfg.maxCoord);
-        } else if (cfg.dir === -1 && st.pos < cfg.minCoord) {
-          st.pos = cfg.maxCoord - (cfg.minCoord - st.pos);
+        let wrapped = false;
+        st.s += st.speed * cfg.dir * motionDt;
+        if (cfg.dir === 1 && st.s > totalLen) {
+          st.s -= totalLen;
+          wrapped = true;
+        } else if (cfg.dir === -1 && st.s < 0) {
+          st.s += totalLen;
+          wrapped = true;
         }
         st.wheelAngle += (st.speed * motionDt) / 0.33;
+
+        sampleSmoothRoadPose(poly, st.s, cfg.laneOffset, cfg.dir, SMOOTH_OUT);
+        st.wx = SMOOTH_OUT.wx;
+        st.wz = SMOOTH_OUT.wz;
+        st.tx = SMOOTH_OUT.tx;
+        st.tz = SMOOTH_OUT.tz;
+        st.yaw = wrapped
+          ? SMOOTH_OUT.yaw
+          : lerpAngle(st.yaw, SMOOTH_OUT.yaw, Math.min(1, motionDt * 11));
       }
 
-      // 刹车灯与夜间尾灯强度
+      // 刹车灯与夜间尾灯柔边光晕联动
       const baseTail = lerp(0.28, 1.65, nightFactor);
-      assets.vehicleTailMats[i].emissiveIntensity = st.isBraking ? Math.max(baseTail, 2.75) : baseTail;
+      assets.vehicleTailMats[i].emissiveIntensity = st.isBraking
+        ? Math.max(baseTail, 2.75)
+        : baseTail;
 
       const grp = vehicleGroupRefs.current[i];
       if (grp) {
-        if (cfg.axis === 'x') {
-          grp.position.set(st.pos, 0.04, cfg.fixedCoord);
-          grp.rotation.y = cfg.dir === 1 ? Math.PI / 2 : -Math.PI / 2;
-        } else {
-          grp.position.set(cfg.fixedCoord, 0.04, st.pos);
-          grp.rotation.y = cfg.dir === 1 ? 0 : Math.PI;
-        }
+        grp.position.set(st.wx, 0.04, st.wz);
+        grp.rotation.y = st.yaw;
       }
 
       const wheels = vehicleWheelRefs.current[i];
@@ -934,13 +1082,20 @@ export function ParkTrafficAndPeople() {
         if (wg) wg.rotation.x = st.wheelAngle;
       }
 
-      const beam = vehicleBeamRefs.current[i];
-      if (beam) {
-        beam.visible = nightFactor > 0.08;
+      const hGlow = vehicleHeadGlowRefs.current[i];
+      if (hGlow) {
+        hGlow.visible = showRoadGlow;
+      }
+      const tGlow = vehicleTailGlowRefs.current[i];
+      if (tGlow) {
+        tGlow.visible = showRoadGlow;
+        tGlow.material = st.isBraking
+          ? assets.taillightGlowBrakeMat
+          : assets.taillightGlowCruiseMat;
       }
     }
 
-    // ==================== 3. 20 名园区漫步小人 + 雨天自动撑小雨伞 ====================
+    // ==================== 3. 22 名园区漫步打伞小人（消费 PEDESTRIAN_WALKWAYS） ====================
     const isRainy = isRainyCondition(telemetry.weather.condition);
     const isLateNight = simulatedHour >= 22 || simulatedHour < 6.5;
     const pedStates = pedStatesRef.current;
@@ -948,9 +1103,8 @@ export function ParkTrafficAndPeople() {
     for (let i = 0; i < PEDESTRIAN_CONFIGS.length; i += 1) {
       const cfg = PEDESTRIAN_CONFIGS[i];
       const st = pedStates[i];
-      const loop = WALK_LOOPS[cfg.loopIndex];
+      const walkway = PARK_WALKWAYS[cfg.walkwayIndex];
 
-      // 深夜 22:00-06:30 活跃人数柔和减半
       const targetActive = isLateNight && !cfg.nightActive ? 0 : 1;
       st.activeScale = lerp(st.activeScale, targetActive, Math.min(1, dt * 2.5));
 
@@ -963,7 +1117,6 @@ export function ParkTrafficAndPeople() {
       }
       root.visible = true;
 
-      // 雨伞平滑展开/收起（0 -> 1）与雨天步速微增 1.25x
       const targetUmbrella = isRainy ? 1 : 0;
       const deltaUmb = targetUmbrella - st.umbrellaOpen;
       if (Math.abs(deltaUmb) > 0.001) {
@@ -976,19 +1129,26 @@ export function ParkTrafficAndPeople() {
 
       const walkSpeed = cfg.baseSpeed * st.speedMult;
       if (motionDt > 0) {
-        st.dist += walkSpeed * cfg.direction * motionDt;
+        st.s += walkSpeed * st.dir * motionDt;
+        const margin = 1.2;
+        if (st.s >= walkway.totalLength - margin) {
+          st.s = walkway.totalLength - margin;
+          st.dir = -1;
+        } else if (st.s <= margin) {
+          st.s = margin;
+          st.dir = 1;
+        }
         st.gaitPhase += motionDt * walkSpeed * 4.4;
       }
 
-      sampleClosedLoop(loop, st.dist, cfg.direction, PED_SAMPLE);
-      st.yaw = lerpAngle(st.yaw, PED_SAMPLE.yaw, Math.min(1, dt * 9));
+      sampleSmoothRoadPose(walkway, st.s, cfg.laneOffset, st.dir, SMOOTH_OUT);
+      st.yaw = lerpAngle(st.yaw, SMOOTH_OUT.yaw, Math.min(1, dt * 9));
 
       const finalScale = cfg.heightScale * st.activeScale;
-      root.position.set(PED_SAMPLE.x, 0.04, PED_SAMPLE.z);
+      root.position.set(SMOOTH_OUT.wx, 0.04, SMOOTH_OUT.wz);
       root.rotation.y = st.yaw;
       root.scale.setScalar(finalScale);
 
-      // 自然摆臂与迈腿正弦步态
       const swing = Math.sin(st.gaitPhase);
       const bob = Math.abs(Math.sin(st.gaitPhase)) * 0.045;
 
@@ -1006,7 +1166,6 @@ export function ParkTrafficAndPeople() {
       const leftArm = pedLeftArmRefs.current[i];
       if (leftArm) leftArm.rotation.x = -swing * 0.38;
 
-      // 右臂在撑伞时平滑抬起前伸稳稳握持伞柄，收伞后恢复自然摆臂
       const rightArm = pedRightArmRefs.current[i];
       const uSmooth = st.umbrellaOpen * st.umbrellaOpen * (3 - 2 * st.umbrellaOpen);
       if (rightArm) {
@@ -1015,7 +1174,6 @@ export function ParkTrafficAndPeople() {
         rightArm.rotation.z = lerp(0, -0.08, uSmooth);
       }
 
-      // 头顶现代小雨伞平滑缩放展开（与伞柄严格共轴，自然向头顶中心微倾并随微风轻晃）
       const umbGrp = pedUmbrellaRefs.current[i];
       if (umbGrp) {
         const showUmb = uSmooth > 0.015;
@@ -1031,18 +1189,13 @@ export function ParkTrafficAndPeople() {
 
   return (
     <group name="park-traffic-and-people">
-      {/* ==================== 1. 主十字路口 (44, 0, 88) 四座 L 型悬臂红绿灯 ==================== */}
+      {/* ==================== 1. 28° 斜角主路口四座 L 型悬臂红绿灯 ==================== */}
       {TRAFFIC_POLES.map((pole) => {
         const rMat = pole.group === 'ew' ? assets.ewRedMat : assets.nsRedMat;
         const yMat = pole.group === 'ew' ? assets.ewYellowMat : assets.nsYellowMat;
         const gMat = pole.group === 'ew' ? assets.ewGreenMat : assets.nsGreenMat;
         return (
-          <group
-            key={pole.id}
-            position={pole.position}
-            rotation={[0, pole.rotationY, 0]}
-          >
-            {/* 基座与立杆 */}
+          <group key={pole.id} position={pole.position} rotation={[0, pole.rotationY, 0]}>
             <mesh
               position={[0, 0.18, 0]}
               geometry={assets.poleBaseGeo}
@@ -1055,35 +1208,30 @@ export function ParkTrafficAndPeople() {
               material={assets.poleSteelMat}
               castShadow
             />
-            {/* 水平悬臂横杆（向局部 +X 延伸） */}
             <mesh
               position={[2.95, 6.22, 0]}
               geometry={assets.poleArmGeo}
               material={assets.poleSteelMat}
               castShadow
             />
-            {/* 红黄绿三色悬臂灯箱 */}
             <group position={[4.15, 6.18, 0]}>
               <mesh
                 geometry={assets.signalHousingGeo}
                 material={assets.signalBoxMat}
                 castShadow
               />
-              {/* 红灯 */}
               <mesh position={[-0.5, 0, 0]} geometry={assets.signalLensGeo} material={rMat} />
               <mesh
                 position={[-0.5, 0.21, -0.22]}
                 geometry={assets.signalVisorGeo}
                 material={assets.signalBoxMat}
               />
-              {/* 黄灯 */}
               <mesh position={[0, 0, 0]} geometry={assets.signalLensGeo} material={yMat} />
               <mesh
                 position={[0, 0.21, -0.22]}
                 geometry={assets.signalVisorGeo}
                 material={assets.signalBoxMat}
               />
-              {/* 绿灯 */}
               <mesh position={[0.5, 0, 0]} geometry={assets.signalLensGeo} material={gMat} />
               <mesh
                 position={[0.5, 0.21, -0.22]}
@@ -1095,14 +1243,18 @@ export function ParkTrafficAndPeople() {
         );
       })}
 
-      {/* ==================== 2. 三面市政主路 14 辆写实过路车辆 ==================== */}
+      {/* ==================== 2. 16 辆斜角/圆弧市政过路车辆（流线车灯 + 柔边光晕） ==================== */}
       {ROAD_VEHICLES.map((cfg, i) => {
         const isVan = cfg.kind === 'van';
         const isSuv = cfg.kind === 'suv';
         const wheelZ = isVan ? 1.56 : 1.36;
         const wheelX = isVan ? 0.96 : 0.9;
-        const frontZ = isVan ? 2.48 : isSuv ? 2.25 : 2.18;
-        const rearZ = isVan ? -2.46 : isSuv ? -2.25 : -2.18;
+        const frontZ = isVan ? 2.46 : isSuv ? 2.23 : 2.16;
+        const rearZ = isVan ? -2.45 : isSuv ? -2.23 : -2.16;
+        const headY = isVan ? 0.68 : isSuv ? 0.73 : 0.63;
+        const tailY = isVan ? 0.7 : isSuv ? 0.77 : 0.67;
+        const podX = isVan ? 0.72 : isSuv ? 0.68 : 0.64;
+
         return (
           <group
             key={cfg.id}
@@ -1158,7 +1310,6 @@ export function ParkTrafficAndPeople() {
 
             {cfg.kind === 'van' && (
               <>
-                {/* 小型纯电物流厢货驾驶室 + 货厢 + 新能源青蓝条纹 */}
                 <mesh
                   position={[0, 1.02, 1.72]}
                   geometry={assets.vanCabGeo}
@@ -1186,27 +1337,64 @@ export function ParkTrafficAndPeople() {
               </>
             )}
 
-            {/* 前大灯 (+Z) 与后尾灯/刹车灯 (-Z) */}
+            {/* 圆润流线 LED 前大灯组 (+Z) */}
             <mesh
-              position={[0, isVan ? 0.68 : isSuv ? 0.72 : 0.62, frontZ]}
-              geometry={assets.lightBarGeo}
+              position={[-podX, headY, frontZ]}
+              rotation={[0, -0.22, 0]}
+              geometry={assets.headlightPodGeo}
               material={assets.headlightMat}
             />
             <mesh
-              position={[0, isVan ? 0.68 : isSuv ? 0.76 : 0.66, rearZ]}
-              geometry={assets.lightBarGeo}
+              position={[podX, headY, frontZ]}
+              rotation={[0, 0.22, 0]}
+              geometry={assets.headlightPodGeo}
+              material={assets.headlightMat}
+            />
+            {!isVan && (
+              <mesh
+                position={[0, headY + 0.03, frontZ + 0.03]}
+                geometry={assets.drlStripGeo}
+                material={assets.drlMat}
+              />
+            )}
+
+            {/* 贯穿式圆角 LED 尾灯/刹车灯组 (-Z) */}
+            <mesh
+              position={[0, tailY, rearZ]}
+              geometry={assets.taillightBarGeo}
+              material={assets.vehicleTailMats[i]}
+            />
+            <mesh
+              position={[-podX - 0.08, tailY, rearZ + 0.01]}
+              geometry={assets.taillightPodGeo}
+              material={assets.vehicleTailMats[i]}
+            />
+            <mesh
+              position={[podX + 0.08, tailY, rearZ + 0.01]}
+              geometry={assets.taillightPodGeo}
               material={assets.vehicleTailMats[i]}
             />
 
-            {/* 夜间前大灯轻柔路面光束 */}
+            {/* 夜间前照灯与尾灯贴地柔边径向渐隐光晕（彻底消除长方形硬边） */}
             <mesh
               ref={(el) => {
-                vehicleBeamRefs.current[i] = el;
+                vehicleHeadGlowRefs.current[i] = el;
               }}
-              position={[0, 0.08, frontZ + 3.1]}
-              geometry={assets.beamConeGeo}
-              material={assets.headlightBeamMat}
+              position={[0, 0.05, frontZ + 2.0]}
+              geometry={assets.headGlowGeo}
+              material={assets.headlightGlowMat}
               visible={false}
+              renderOrder={6}
+            />
+            <mesh
+              ref={(el) => {
+                vehicleTailGlowRefs.current[i] = el;
+              }}
+              position={[0, 0.05, rearZ - 0.65]}
+              geometry={assets.tailGlowGeo}
+              material={assets.taillightGlowCruiseMat}
+              visible={false}
+              renderOrder={6}
             />
 
             {/* 4 个可旋转车轮 */}
@@ -1231,7 +1419,7 @@ export function ParkTrafficAndPeople() {
         );
       })}
 
-      {/* ==================== 3. 20 名园区漫步立体小人 + 雨天自动撑小雨伞 ==================== */}
+      {/* ==================== 3. 22 名外扩零穿模漫步立体小人 + 雨天自动撑小雨伞 ==================== */}
       {PEDESTRIAN_CONFIGS.map((cfg, i) => {
         const topMat = assets.pedTopMats[i % assets.pedTopMats.length];
         const pantsMat = assets.pedPantsMats[i % assets.pedPantsMats.length];
@@ -1244,20 +1432,17 @@ export function ParkTrafficAndPeople() {
               pedRootRefs.current[i] = el;
             }}
           >
-            {/* 躯干与头部（随步态微幅上下起伏） */}
             <group
               ref={(el) => {
                 pedBodyRefs.current[i] = el;
               }}
             >
-              {/* 胶囊身体 */}
               <mesh
                 position={[0, 1.04, 0]}
                 geometry={assets.torsoGeo}
                 material={topMat}
                 castShadow
               />
-              {/* 圆头 + 发冠 */}
               <mesh
                 position={[0, 1.54, 0]}
                 geometry={assets.headGeo}
@@ -1270,7 +1455,6 @@ export function ParkTrafficAndPeople() {
                 material={assets.hairMat}
               />
 
-              {/* 左臂（肩关节枢轴 y=1.24） */}
               <group
                 position={[0.23, 1.24, 0]}
                 ref={(el) => {
@@ -1285,7 +1469,6 @@ export function ParkTrafficAndPeople() {
                 />
               </group>
 
-              {/* 右臂（肩关节枢轴 y=1.24，雨天平滑抬起持伞） */}
               <group
                 position={[-0.23, 1.24, 0]}
                 ref={(el) => {
@@ -1300,7 +1483,6 @@ export function ParkTrafficAndPeople() {
                 />
               </group>
 
-              {/* 内置现代小雨伞（握把精准落在抬起的右手中，伞柄与伞面共轴微倾遮护头顶） */}
               <group
                 position={[-0.19, 1.21, 0.34]}
                 ref={(el) => {
@@ -1308,27 +1490,23 @@ export function ParkTrafficAndPeople() {
                 }}
                 visible={false}
               >
-                {/* 伞把 */}
                 <mesh
                   position={[0, -0.02, 0]}
                   geometry={assets.umbrellaHandleGeo}
                   material={assets.umbrellaHandleMat}
                 />
-                {/* 细长金属伞柄 */}
                 <mesh
                   position={[0, 0.44, 0]}
                   geometry={assets.umbrellaShaftGeo}
                   material={assets.umbrellaShaftMat}
                   castShadow
                 />
-                {/* 彩色圆锥伞面（与伞柄严格共轴） */}
                 <mesh
                   position={[0, 0.85, 0]}
                   geometry={assets.umbrellaCanopyGeo}
                   material={canopyMat}
                   castShadow
                 />
-                {/* 金属伞尖 */}
                 <mesh
                   position={[0, 1.0, 0]}
                   geometry={assets.umbrellaTipGeo}
@@ -1337,7 +1515,6 @@ export function ParkTrafficAndPeople() {
               </group>
             </group>
 
-            {/* 左腿（髋关节枢轴 y=0.74） */}
             <group
               position={[0.1, 0.74, 0]}
               ref={(el) => {
@@ -1357,7 +1534,6 @@ export function ParkTrafficAndPeople() {
               />
             </group>
 
-            {/* 右腿（髋关节枢轴 y=0.74） */}
             <group
               position={[-0.1, 0.74, 0]}
               ref={(el) => {

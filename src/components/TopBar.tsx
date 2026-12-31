@@ -10,15 +10,19 @@ import {
   CloudSun,
   Compass,
   Cpu,
+  Download,
   Eye,
   EyeOff,
   Navigation,
+  Play,
   Snowflake,
   Sparkles,
+  Square,
   Sun,
   Zap,
 } from 'lucide-react';
 import { useParkStore } from '../store/useParkStore';
+import { downloadDailyCsvReport } from '../utils/exportReport';
 import type { CameraPreset, TouPeriod, WeatherCondition } from '../types/vpp';
 
 function WeatherGlyph({ condition, isDaytime }: { condition: WeatherCondition; isDaytime: boolean }) {
@@ -49,7 +53,7 @@ const CAMERA_TABS: {
   Icon: typeof Compass;
 }[] = [
   { id: 'overview', label: '全园鸟瞰', Icon: Compass },
-  { id: 'storage', label: '地上储能', Icon: BatteryCharging },
+  { id: 'storage', label: '液冷储能', Icon: BatteryCharging },
   { id: 'charging', label: '光储充', Icon: Zap },
   { id: 'entrance', label: '门户路口', Icon: Navigation },
 ];
@@ -86,12 +90,22 @@ export function TopBar() {
   const setQualityMode = useParkStore((s) => s.setQualityMode);
   const toggleDemoBar = useParkStore((s) => s.toggleDemoBar);
   const setActiveLeftTab = useParkStore((s) => s.setActiveLeftTab);
+  const tourActive = useParkStore((s) => s.tourActive);
+  const startTour = useParkStore((s) => s.startTour);
+  const stopTour = useParkStore((s) => s.stopTour);
   const isLiveTime = useParkStore((s) => s.isLiveTime);
   const weatherOverride = useParkStore((s) => s.weatherOverride);
+  const activeAlarms = useParkStore((s) => s.activeAlarms);
   const telemetry = useParkStore((s) => s.telemetry);
 
   const isDaytime = telemetry.solar.isDaytime;
   const isSimulating = !isLiveTime || weatherOverride !== null;
+
+  // 活跃故障告警计数（非 resolved 状态）
+  const activeAlarmCount = useMemo(
+    () => activeAlarms.filter((a) => a.status !== 'resolved').length,
+    [activeAlarms]
+  );
 
   // 未读告警/调度事件计数（打开 EventLogPopover 自动已读清零）
   const seenIdsRef = useRef<Set<string>>(new Set());
@@ -156,7 +170,7 @@ export function TopBar() {
     <header className="fixed top-3 left-3 right-3 z-30 pointer-events-none flex items-center justify-between gap-2 select-none">
       {/* 左胶囊：园区标题 + 实况天气微胶囊 + 当前峰平谷电价徽章 */}
       <div
-        className={`pointer-events-auto h-11 px-3 rounded-full flex items-center gap-2.5 min-w-0 transition-all duration-500 ${glassCls}`}
+        className={`pointer-events-auto h-11 px-3 rounded-full flex items-center gap-2 min-w-0 transition-all duration-500 ${glassCls}`}
       >
         {/* 园区标识与名称 */}
         <div className="flex items-center gap-2 shrink-0">
@@ -193,14 +207,14 @@ export function TopBar() {
           <span className="font-semibold vpp-tabular whitespace-nowrap">
             {weather.temperature.toFixed(1)}°C
           </span>
-          <span className={`text-[11px] vpp-tabular whitespace-nowrap hidden lg:inline ${mutedTextCls}`}>
+          <span className={`text-[11px] vpp-tabular whitespace-nowrap hidden 2xl:inline ${mutedTextCls}`}>
             {Math.round(weather.shortwaveRadiation)} W/m²
           </span>
           <span className={`text-[11px] vpp-tabular whitespace-nowrap hidden 2xl:inline ${mutedTextCls}`}>
             {shortTime}
           </span>
           <span
-            className={`inline-flex items-center gap-1 pl-1 text-[10px] font-medium whitespace-nowrap ${
+            className={`inline-flex items-center gap-1 pl-0.5 text-[10px] font-medium whitespace-nowrap ${
               isSimulating
                 ? isDaytime
                   ? 'text-amber-600'
@@ -223,10 +237,10 @@ export function TopBar() {
         <button
           type="button"
           onClick={() => setActiveLeftTab('price')}
-          className={`hidden md:inline-flex items-center gap-1 h-6 px-2.5 rounded-full border text-[11px] font-medium vpp-tabular whitespace-nowrap transition-transform hover:scale-[1.03] active:scale-[0.98] shrink-0 ${
+          className={`hidden md:inline-flex items-center gap-1 h-6 px-2 rounded-full border text-[11px] font-medium vpp-tabular whitespace-nowrap transition-transform hover:scale-[1.03] active:scale-[0.98] shrink-0 ${
             isDaytime ? touMeta.dayCls : touMeta.nightCls
           }`}
-          title="工商业分时电价（点击查看 24h 现货电价预测与报量策略）"
+          title="分时电价（点击查看 24h 现货电价预测与复盘）"
         >
           <span>{touMeta.label}</span>
           <span className="font-semibold">
@@ -241,13 +255,13 @@ export function TopBar() {
         className={`pointer-events-auto h-11 p-1 rounded-full flex items-center gap-0.5 shrink-0 transition-all duration-500 ${glassCls}`}
       >
         {CAMERA_TABS.map(({ id, label, Icon }) => {
-          const active = cameraPreset === id;
+          const active = !tourActive && cameraPreset === id;
           return (
             <button
               key={id}
               type="button"
               onClick={() => setCameraPreset(id)}
-              className={`flex items-center gap-1.5 h-9 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-all duration-200 ${
+              className={`flex items-center gap-1.5 h-9 px-2.5 rounded-full text-xs font-medium whitespace-nowrap transition-all duration-200 ${
                 active
                   ? isDaytime
                     ? 'bg-slate-900 text-white shadow-sm'
@@ -264,42 +278,115 @@ export function TopBar() {
         })}
       </nav>
 
-      {/* 右胶囊：事件日志 + 轻薄本画质切换 + 纯净清屏 */}
+      {/* 右胶囊：巡航导览 + CSV 日报 + 告警事件日志 + 画质 + 纯净清屏 */}
       <div
-        className={`pointer-events-auto h-11 p-1 rounded-full flex items-center gap-1 shrink-0 transition-all duration-500 ${glassCls}`}
+        className={`pointer-events-auto h-11 p-1 rounded-full flex items-center gap-0.5 shrink-0 transition-all duration-500 ${glassCls}`}
       >
-        {/* 事件日志按钮（带未读小红/蓝点） */}
+        {/* 巡航导览 / 停止巡航 */}
+        <button
+          type="button"
+          onClick={() => (tourActive ? stopTour() : startTour(0))}
+          className={`flex items-center gap-1.5 h-9 px-2.5 rounded-full text-xs font-medium whitespace-nowrap transition-all duration-200 ${
+            tourActive
+              ? 'bg-emerald-500 text-white shadow-[0_0_16px_rgba(16,185,129,0.45)]'
+              : isDaytime
+                ? 'text-slate-700 hover:bg-emerald-500/10 hover:text-emerald-700'
+                : 'text-slate-200 hover:bg-emerald-500/20 hover:text-emerald-300'
+          }`}
+          title={tourActive ? '点击停止 5 站自动巡航导览' : '启动 5 站 3D 自动巡航导览'}
+        >
+          {tourActive ? (
+            <>
+              <span className="relative flex h-2 w-2">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-white" />
+              </span>
+              <Square className="w-3 h-3 fill-current shrink-0" />
+              <span>停止巡航</span>
+            </>
+          ) : (
+            <>
+              <Play className="w-3 h-3 fill-current text-emerald-500 shrink-0" />
+              <span>巡航导览</span>
+            </>
+          )}
+        </button>
+
+        {/* ⬇ 日报（一键下载今日 CSV 日报） */}
+        <button
+          type="button"
+          onClick={() => downloadDailyCsvReport(telemetry)}
+          className={`flex items-center gap-1 h-9 px-2.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
+            isDaytime
+              ? 'text-slate-700 hover:bg-slate-900/[0.06]'
+              : 'text-slate-200 hover:bg-white/10'
+          }`}
+          title="导出今日零碳智慧园区 VPP 能碳与收益运行日报（CSV）"
+        >
+          <Download className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+          <span>日报</span>
+        </button>
+
+        <span className={`w-px h-4 mx-0.5 shrink-0 ${dividerCls}`} />
+
+        {/* 告警与事件日志按钮（活跃故障告警时脉冲红点 + 告警数） */}
         <button
           type="button"
           data-eventlog-trigger="true"
           onClick={() => toggleEventLog()}
-          className={`relative flex items-center gap-1.5 h-9 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-all duration-200 ${
+          className={`relative flex items-center gap-1.5 h-9 px-2.5 rounded-full text-xs font-medium whitespace-nowrap transition-all duration-200 ${
             eventLogOpen
               ? isDaytime
                 ? 'bg-sky-500 text-white shadow-sm'
                 : 'bg-sky-500/90 text-white shadow-[0_0_14px_rgba(56,189,248,0.35)]'
-              : isDaytime
-                ? 'text-slate-700 hover:bg-slate-900/[0.06]'
-                : 'text-slate-200 hover:bg-white/10'
+              : activeAlarmCount > 0
+                ? isDaytime
+                  ? 'bg-rose-500/15 text-rose-700 ring-1 ring-rose-500/35 hover:bg-rose-500/20'
+                  : 'bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/40 hover:bg-rose-500/30'
+                : isDaytime
+                  ? 'text-slate-700 hover:bg-slate-900/[0.06]'
+                  : 'text-slate-200 hover:bg-white/10'
           }`}
-          title="查看实时气象联动、峰谷切换与 VPP 调度事件日志"
+          title={
+            activeAlarmCount > 0
+              ? `当前有 ${activeAlarmCount} 条活跃故障告警，点击立即飞镜定位与消警处置`
+              : '查看实时告警、气象联动与 VPP 调度事件日志'
+          }
         >
-          <Bell className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden xl:inline">事件日志</span>
-          {unreadCount > 0 && (
-            <span className="inline-flex items-center justify-center min-w-[17px] h-[17px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold vpp-tabular leading-none shadow-sm">
-              {unreadCount > 99 ? '99+' : unreadCount}
+          <span className="relative inline-flex">
+            <Bell
+              className={`w-3.5 h-3.5 shrink-0 ${
+                activeAlarmCount > 0 && !eventLogOpen ? 'text-rose-500 animate-pulse' : ''
+              }`}
+            />
+            {activeAlarmCount > 0 && (
+              <span className="absolute -top-1 -right-1 flex h-2 w-2">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-80" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-rose-500" />
+              </span>
+            )}
+          </span>
+          <span className="hidden 2xl:inline">告警日志</span>
+          {activeAlarmCount > 0 ? (
+            <span className="inline-flex items-center justify-center min-w-[17px] h-[17px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold vpp-tabular leading-none shadow-sm animate-pulse">
+              {activeAlarmCount}
             </span>
+          ) : (
+            unreadCount > 0 && (
+              <span className="inline-flex items-center justify-center min-w-[17px] h-[17px] px-1 rounded-full bg-sky-500 text-white text-[10px] font-bold vpp-tabular leading-none shadow-sm">
+                {unreadCount > 99 ? '99+' : unreadCount}
+              </span>
+            )
           )}
         </button>
 
-        <span className={`w-px h-4 shrink-0 ${dividerCls}`} />
+        <span className={`w-px h-4 mx-0.5 shrink-0 ${dividerCls}`} />
 
         {/* 画质切换：流畅 / 高清 */}
         <button
           type="button"
           onClick={() => setQualityMode(qualityMode === 'smooth' ? 'high' : 'smooth')}
-          className={`flex items-center gap-1.5 h-9 px-2.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
+          className={`flex items-center gap-1 h-9 px-2 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
             isDaytime
               ? 'text-slate-700 hover:bg-slate-900/[0.06]'
               : 'text-slate-200 hover:bg-white/10'
@@ -315,17 +402,14 @@ export function TopBar() {
           ) : (
             <Cpu className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
           )}
-          <span className="hidden 2xl:inline text-[11px] opacity-75">画质：</span>
-          <span>{qualityMode === 'smooth' ? '流畅' : '高清'}</span>
+          <span className="hidden xl:inline">{qualityMode === 'smooth' ? '流畅' : '高清'}</span>
         </button>
-
-        <span className={`w-px h-4 shrink-0 ${dividerCls}`} />
 
         {/* 纯净清屏 */}
         <button
           type="button"
           onClick={() => toggleCleanMode(true)}
-          className={`flex items-center gap-1.5 h-9 px-3 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
+          className={`flex items-center gap-1 h-9 px-2.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
             isDaytime
               ? 'text-slate-700 hover:bg-slate-900/[0.06]'
               : 'text-slate-200 hover:bg-white/10'
@@ -333,7 +417,7 @@ export function TopBar() {
           title="一键隐藏全部界面，全屏欣赏 3D 零碳园区"
         >
           <EyeOff className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden lg:inline">纯净清屏</span>
+          <span className="hidden xl:inline">清屏</span>
         </button>
       </div>
     </header>
